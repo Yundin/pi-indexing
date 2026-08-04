@@ -117,6 +117,12 @@ export async function startMockOpenRouter(options: MockOpenRouterOptions = {}): 
     url: `http://127.0.0.1:${port}/api/v1`,
     port,
     requestCount: () => requestCount,
-    close: () => new Promise<void>((resolve) => server.close(() => resolve())),
+    close: () =>
+      new Promise<void>((resolve) => {
+        // Close idle keep-alive sockets first — otherwise undici pools keep
+        // them open and server.close() waits (or hangs under fake timers).
+        server.closeAllConnections?.()
+        server.close(() => resolve())
+      }),
   }
 }

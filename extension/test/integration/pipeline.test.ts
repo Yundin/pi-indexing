@@ -77,6 +77,27 @@ async function waitForGone(
   return !(await searchFinds(ctx, query, predicate))
 }
 
+/** Like waitForSearch/waitForGone, but for workers with the fake clock
+ * installed: advances worker time (past the watcher debounce / chokidar
+ * stability window) instead of real-polling for every 400ms. */
+async function waitForSearchWithClock(
+  ctx: Ctx,
+  query: string,
+  predicate: (filePath: string) => boolean,
+  timeoutMs = 15_000,
+): Promise<boolean> {
+  return ctx.worker.tickUntil(async () => searchFinds(ctx, query, predicate), timeoutMs, 200)
+}
+
+async function waitForGoneWithClock(
+  ctx: Ctx,
+  query: string,
+  predicate: (filePath: string) => boolean,
+  timeoutMs = 15_000,
+): Promise<boolean> {
+  return ctx.worker.tickUntil(async () => !(await searchFinds(ctx, query, predicate)), timeoutMs, 200)
+}
+
 test("fresh scan indexes supported files and search finds them by meaning", async () => {
   await withPipeline(SAMPLE_FILES, async (ctx) => {
     await initAndComplete(ctx)
@@ -149,29 +170,36 @@ test("fresh scan shows progress from the first processed file", async () => {
 test("incremental add/change/unlink update the index", async () => {
   await withPipeline(SAMPLE_FILES, async (ctx) => {
     await initAndComplete(ctx)
+    // Time machine: watcher debounce + chokidar stability become fake — tick
+    // past them instead of real-polling.
+    await ctx.worker.installClock()
 
     // add
     await ctx.project.write("src/new.ts", "export function brandNewFeature(): string { return 'fresh-value'; }\n")
-    assert.ok(await waitForSearch(ctx, "brandNewFeature fresh", (f) => f.endsWith("new.ts")))
+    assert.ok(await waitForSearchWithClock(ctx, "brandNewFeature fresh", (f) => f.endsWith("new.ts")))
 
     // change
     await ctx.project.write("src/utils.ts", "export function turboBoost(level: number): number { return level * 100; }\n")
-    assert.ok(await waitForSearch(ctx, "turboBoost level", (f) => f.endsWith("utils.ts")))
-    assert.ok(await waitForGone(ctx, "unique id prefix generator", (f) => f.endsWith("utils.ts")))
+    assert.ok(await waitForSearchWithClock(ctx, "turboBoost level", (f) => f.endsWith("utils.ts")))
+    assert.ok(await waitForGoneWithClock(ctx, "unique id prefix generator", (f) => f.endsWith("utils.ts")))
 
     // unlink
     await ctx.project.remove("src/math.ts")
-    assert.ok(await waitForGone(ctx, "multiply Calculator", (f) => f.endsWith("math.ts")))
+    assert.ok(await waitForGoneWithClock(ctx, "multiply Calculator", (f) => f.endsWith("math.ts")))
   })
 })
 
 test("incremental updates report progress", async () => {
   await withPipeline(SAMPLE_FILES, async (ctx) => {
     await initAndComplete(ctx)
+    await ctx.worker.installClock()
     ctx.worker.clearStatuses()
     await ctx.project.write("src/inc1.ts", "export function alphaOne(): number { return 1; }\n")
     await ctx.project.write("src/inc2.ts", "export function alphaTwo(): number { return 2; }\n")
-    await ctx.worker.waitForState("Complete", 30_000)
+    assert.ok(
+      await ctx.worker.tickUntil(() => ctx.worker.statusSequence().some((s) => s.startsWith("Complete")), 15_000, 300),
+      "incremental batch completed",
+    )
     const seq = ctx.worker.statusSequence()
     assert.ok(seq.some((s) => s.startsWith("In Progress")), `incremental progress shown, got: ${seq.join(", ")}`)
   })
@@ -182,8 +210,9 @@ test("files created mid-scan are indexed afterwards (gated incremental)", async 
   for (let i = 0; i < 30; i++) many[`src/f${i}.ts`] = `export function midScanFn${i}(x: number): number { return x + ${i}; }\n`.repeat(4)
   await withPipeline(many, async (ctx) => {
     await ctx.worker.init(ctx.project.root, makeInit(ctx.project.root, "test-key"))
-    // create the file while the initial scan is still running
-    await new Promise((r) => setTimeout(r, 400))
+    // wait until the scan is demonstrably in flight (first progress event),
+    // then create the file mid-scan — deterministic, no arbitrary sleep
+    assert.ok(await ctx.worker.waitForState("In Progress", 30_000), "scan started")
     await ctx.project.write("src/midscan.ts", "export function midScanTurbine(): string { return 'spin-value'; }\n")
     await ctx.worker.waitForState("Complete", 60_000)
     // the pending incremental update is applied right after the scan's Complete
@@ -236,7 +265,9 @@ test("embedding failure surfaces as Error status", async () => {
   const project = await createProject(SAMPLE_FILES)
   const worker = WorkerHarness.spawn()
   try {
-    const status = await worker.init(project.root, makeInit(project.root, "test-key"))
+    // The openai client retries the connection failure twice with real
+    // 500ms/1000ms backoff; the fake clock + parallel ticking collapses that.
+    const status = await worker.initWithClock(project.root, makeInit(project.root, "test-key"))
     assert.equal(status.state, "Error")
   } finally {
     if (prev === undefined) delete process.env.PI_EMBEDDING_BASE_URL

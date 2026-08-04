@@ -6,6 +6,7 @@ import { parentPort } from "node:worker_threads"
 import type { Request, Result, Event } from "../shared/protocol.ts"
 import { CodeIndexManager } from "./index-manager.ts"
 import { setWorkerLogSink, type LogEntry } from "./log.ts"
+import { installClock, uninstallClock, tickClock } from "./clock.ts"
 
 const post = (message: Result | Event) => {
   parentPort?.postMessage(message)
@@ -55,6 +56,27 @@ function pathToIndexingDir(directory: string, root: string): string {
 
 async function handle(request: Request): Promise<void> {
   try {
+    // Test-only time machine (clock.*) — global, not per-project. Must run
+    // before any pipeline timer is armed, so the harness installs it right
+    // after spawn. Keyed like everything else for request ordering.
+    if (request.method === "clock.install") {
+      await installClock()
+      post({ type: "result", id: request.id, method: "clock.install", ok: true, value: undefined })
+      return
+    }
+
+    if (request.method === "clock.tick") {
+      await tickClock(request.input.ms)
+      post({ type: "result", id: request.id, method: "clock.tick", ok: true, value: undefined })
+      return
+    }
+
+    if (request.method === "clock.uninstall") {
+      uninstallClock()
+      post({ type: "result", id: request.id, method: "clock.uninstall", ok: true, value: undefined })
+      return
+    }
+
     if (request.method === "dispose") {
       await dispose(request.key)
       post({ type: "result", id: request.id, method: "dispose", ok: true, value: undefined })

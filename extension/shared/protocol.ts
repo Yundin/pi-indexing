@@ -52,11 +52,19 @@ export type Request =
   | { type: "request"; id: number; key: string; method: "init"; input: InitInput }
   | { type: "request"; id: number; key: string; method: "search"; input: { query: string; directoryPrefix?: string } }
   | { type: "request"; id: number; key: string; method: "dispose"; input: undefined }
+  // Test-only "time machine": installs/advances a fake clock inside the worker
+  // (see worker/clock.ts). Never used by the production extension.
+  | { type: "request"; id: number; key: string; method: "clock.install"; input: undefined }
+  | { type: "request"; id: number; key: string; method: "clock.tick"; input: { ms: number } }
+  | { type: "request"; id: number; key: string; method: "clock.uninstall"; input: undefined }
 
 export type Result =
   | { type: "result"; id: number; method: "init"; ok: true; value: IndexingStatus }
   | { type: "result"; id: number; method: "search"; ok: true; value: VectorStoreSearchResult[] }
   | { type: "result"; id: number; method: "dispose"; ok: true; value: undefined }
+  | { type: "result"; id: number; method: "clock.install"; ok: true; value: undefined }
+  | { type: "result"; id: number; method: "clock.tick"; ok: true; value: undefined }
+  | { type: "result"; id: number; method: "clock.uninstall"; ok: true; value: undefined }
   | { type: "result"; id: number; method: Request["method"]; ok: false; error: string }
 
 export type Event =

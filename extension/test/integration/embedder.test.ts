@@ -4,6 +4,7 @@ import { test, beforeEach, afterEach } from "node:test"
 import assert from "node:assert/strict"
 import { OpenRouterEmbedder } from "../../worker/embedder.ts"
 import { startMockOpenRouter, type MockOpenRouter } from "../helpers/mock-openrouter.ts"
+import { runWithFakeTime } from "../helpers/fake-clock.ts"
 import { MAX_ITEM_TOKENS } from "../../worker/constants.ts"
 
 const MODELS = new Map<string, number>() // model -> dim
@@ -65,7 +66,9 @@ test("items above the token limit are skipped", async () => {
 test("retries on 429 with exponential backoff, then succeeds", async () => {
   await withMock({ rateLimitAttempts: 2 }, async (mock) => {
     const e = embedder()
-    const { embeddings } = await e.createEmbeddings(["rate limited request text"])
+    // The retry sleeps (client backoff + embedder's own) are real time sinks;
+    // advance a fake clock instead of waiting them out.
+    const { embeddings } = await runWithFakeTime(() => e.createEmbeddings(["rate limited request text"]))
     assert.equal(embeddings.length, 1)
     assert.ok(mock.requestCount() >= 3, `expected retries, got ${mock.requestCount()} requests`)
   })
@@ -74,7 +77,7 @@ test("retries on 429 with exponential backoff, then succeeds", async () => {
 test("retries on 5xx, then succeeds", async () => {
   await withMock({ serverErrorAttempts: 1 }, async (mock) => {
     const e = embedder()
-    const { embeddings } = await e.createEmbeddings(["server error text here"])
+    const { embeddings } = await runWithFakeTime(() => e.createEmbeddings(["server error text here"]))
     assert.equal(embeddings.length, 1)
     assert.ok(mock.requestCount() >= 2)
   })
@@ -83,7 +86,12 @@ test("retries on 5xx, then succeeds", async () => {
 test("gives up after max retries and surfaces an error", async () => {
   await withMock({ rateLimitAttempts: 99 }, async () => {
     const e = embedder()
-    await assert.rejects(() => e.createEmbeddings(["always rate limited"]), /failed after/)
+    // Was ~17s of real backoff (2x 5s outer sleeps + client internal retries);
+    // under the fake clock the whole retry ladder is advanced in milliseconds.
+    await assert.rejects(
+      () => runWithFakeTime(() => e.createEmbeddings(["always rate limited"])),
+      /failed after/,
+    )
   })
 })
 

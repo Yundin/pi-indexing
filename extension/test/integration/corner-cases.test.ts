@@ -106,6 +106,10 @@ test("two workers on the same project: second is locked, then proceeds after rel
       await a.init(project.root, makeInit(project.root, "test-key"))
       await a.waitForState("Complete")
 
+      // B's time machine is armed BEFORE init, so its lock-retry timer is
+      // fake; the real 5s LOCK_RETRY_INTERVAL is advanced by ticking instead
+      // of waiting it out.
+      await b.installClock()
       // B tries to init while A holds the lock
       const bStatus = await b.init(project.root, makeInit(project.root, "test-key"))
       assert.equal(bStatus.state, "Locked")
@@ -119,7 +123,10 @@ test("two workers on the same project: second is locked, then proceeds after rel
 
       // A releases -> B automatically picks up indexing via the lock retry
       await a.dispose(project.root)
-      assert.ok(await b.waitForState("Complete", 60_000), "B resumed indexing automatically")
+      assert.ok(
+        await b.tickUntil(() => b.statuses.some((s) => s.state === "Complete"), 20_000, 1000),
+        "B resumed indexing automatically",
+      )
       const results = await b.search(project.root, "multiply Calculator")
       assert.ok(results.length > 0)
     } finally {
@@ -183,18 +190,32 @@ test("periodic optimize compacts after many incremental updates", async () => {
     await worker.init(project.root, makeInit(project.root, "test-key"))
     await worker.waitForState("Complete")
 
-    // three writes spaced beyond the 500ms watcher debounce -> three batches
+    // Time machine: chokidar stability checks (200ms) and the watcher debounce
+    // (500ms) become fake, so writes no longer need 1.2s real spacing.
+    await worker.installClock()
+    // The initial full scan already compacted once — remember that log line.
+    const optimizeBefore = worker.logs.filter((l) => l.message.includes("optimized LanceDB table")).length
+
+    // three writes, each waiting for its own "incrementally updated" batch to
+    // finish (the batch itself is real I/O: parse -> embed -> LanceDB)
+    let batchCount = 0
     for (let i = 0; i < 3; i++) {
       await project.write(`src/gen${i}.ts`, `export function generated${i}(): number {\n  return ${i};\n}\n`)
-      await new Promise((r) => setTimeout(r, 1200))
+      const done = await worker.tickUntil(
+        () => worker.logs.filter((l) => l.message.includes("incrementally updated")).length > batchCount,
+        15_000,
+        100,
+      )
+      assert.ok(done, `batch ${i + 1} processed`)
+      batchCount = worker.logs.filter((l) => l.message.includes("incrementally updated")).length
     }
-    // wait until the third batch is done and the optimize (if due) ran
-    const deadline = Date.now() + 20_000
-    while (Date.now() < deadline && !worker.logs.some((l) => l.message.includes("optimized LanceDB table"))) {
-      await new Promise((r) => setTimeout(r, 400))
-    }
+    // the third batch crosses the interval (2) -> the optimize runs after it
     assert.ok(
-      worker.logs.some((l) => l.message.includes("optimized LanceDB table")),
+      await worker.tickUntil(
+        () => worker.logs.filter((l) => l.message.includes("optimized LanceDB table")).length > optimizeBefore,
+        15_000,
+        200,
+      ),
       `optimize ran after interval batches; logs: ${worker.logs.map((l) => l.message).slice(-6)}`,
     )
     // index is still functional after compaction
