@@ -21,6 +21,20 @@ test("FileIgnore excludes dependency/cache dirs and junk files", () => {
   assert.equal(FileIgnore.match(".pi/indexing.js"), false) // file, not dir
 })
 
+test("FileIgnore excludes lockfiles and generated bundles", () => {
+  assert.equal(FileIgnore.match("package-lock.json"), true)
+  assert.equal(FileIgnore.match("apps/web/package-lock.json"), true)
+  assert.equal(FileIgnore.match("yarn.lock"), true)
+  assert.equal(FileIgnore.match("pnpm-lock.yaml"), true)
+  assert.equal(FileIgnore.match("Cargo.lock"), true)
+  assert.equal(FileIgnore.match("go.sum"), true)
+  assert.equal(FileIgnore.match("src/bundle.min.js"), true)
+  assert.equal(FileIgnore.match("src/app.css.map"), true)
+  // real sources still pass
+  assert.equal(FileIgnore.match("src/app.ts"), false)
+  assert.equal(FileIgnore.match("package.json"), false)
+})
+
 test("loadIgnore honors .gitignore rules", async () => {
   const p = await createProject({
     ".gitignore": "generated/\n*.min.js\n",

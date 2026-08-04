@@ -49,6 +49,27 @@ const IGNORE_FILES = [
   "**/coverage/**",
   "**/.nyc_output/**",
   "**/.pi/indexing/**",
+  // Package-manager lockfiles: generated, chunked into thousands of tiny
+  // JSON-pair blocks (package-lock.json alone produced ~2400 points), no
+  // semantic value for search.
+  "**/package-lock.json",
+  "**/npm-shrinkwrap.json",
+  "**/yarn.lock",
+  "**/pnpm-lock.yaml",
+  "**/bun.lock",
+  "**/bun.lockb",
+  "**/composer.lock",
+  "**/Cargo.lock",
+  "**/Gemfile.lock",
+  "**/poetry.lock",
+  "**/Pipfile.lock",
+  "**/uv.lock",
+  "**/flake.lock",
+  "**/go.sum",
+  // Minified bundles and sourcemaps: single giant lines, noise for the index.
+  "**/*.min.js",
+  "**/*.min.css",
+  "**/*.map",
 ]
 
 export const FileIgnore = {
