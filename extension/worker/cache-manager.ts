@@ -55,11 +55,6 @@ export class CacheManager {
     await task
   }
 
-  seedHashes(hashes: Readonly<Record<string, string>>): void {
-    this.fileHashes = { ...hashes }
-    this.scheduleSave()
-  }
-
   async clearCacheFile(): Promise<void> {
     this.fileHashes = {}
     await this.flush()

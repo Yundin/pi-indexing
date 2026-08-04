@@ -43,6 +43,14 @@ export type MockOpenRouterOptions = {
   rateLimitAttempts?: number
   /** Number of consecutive 500 responses before succeeding. */
   serverErrorAttempts?: number
+  /** Persistent failure: every request at index >= failFromRequest (1-based)
+   * returns failStatus instead of embeddings — lets validation succeed while
+   * every subsequent embedding call fails deterministically. */
+  failFromRequest?: number
+  /** Optional inclusive end of the failure window (default: unbounded). */
+  failToRequest?: number
+  /** HTTP status returned once failFromRequest is reached (default 401). */
+  failStatus?: number
   /** Custom embedding function (defaults to hashEmbedding). */
   embed?: EmbeddingHandler
   /** Hook to inspect incoming requests. */
@@ -84,6 +92,12 @@ export async function startMockOpenRouter(options: MockOpenRouterOptions = {}): 
       if (options.serverErrorAttempts && requestCount <= options.serverErrorAttempts) {
         res.statusCode = 500
         res.end(JSON.stringify({ error: { message: "internal error" } }))
+        return
+      }
+      if (options.failFromRequest && requestCount >= options.failFromRequest && !(options.failToRequest !== undefined && requestCount > options.failToRequest)) {
+        const status = options.failStatus ?? 401
+        res.statusCode = status
+        res.end(JSON.stringify({ error: { message: `forced ${status}` } }))
         return
       }
 

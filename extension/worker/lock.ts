@@ -17,10 +17,6 @@ export type LockHandle = {
  * another live process owns the lock (with its pid, when readable). */
 export type LockResult = LockHandle | { locked: true; ownerPid?: number }
 
-export function isLocked(result: LockResult | undefined): result is { locked: true; ownerPid?: number } {
-  return result !== undefined && "locked" in result
-}
-
 function isProcessAlive(pid: number): boolean {
   if (!Number.isInteger(pid) || pid <= 0) return false
   try {

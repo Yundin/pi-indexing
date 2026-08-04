@@ -19,11 +19,14 @@ export const BATCH_SEGMENT_THRESHOLD = 60
 export const MAX_BATCH_RETRIES = 3
 export const INITIAL_RETRY_DELAY_MS = 500
 export const PARSING_CONCURRENCY = 10
-export const MAX_PENDING_BATCHES = 20
 
 /** Embedder */
 export const MAX_BATCH_TOKENS = 100000
 export const MAX_ITEM_TOKENS = 8191
+/** Per-request timeout for embedding HTTP calls (ms). */
+export const EMBEDDING_REQUEST_TIMEOUT_MS = 60_000
+/** Watchdog for worker RPC calls — backstop against a stalled worker (ms). */
+export const RPC_TIMEOUT_MS = 10 * 60_000
 
 /** File watcher */
 export const WATCH_DEBOUNCE_MS = 500

@@ -1,6 +1,6 @@
 // OpenRouter embedder, adapted from Kilo Code's embedders/openrouter.ts (MIT).
 import OpenAI from "openai"
-import { MAX_BATCH_TOKENS, MAX_ITEM_TOKENS, MAX_BATCH_RETRIES, INITIAL_RETRY_DELAY_MS } from "./constants.ts"
+import { MAX_BATCH_TOKENS, MAX_ITEM_TOKENS, MAX_BATCH_RETRIES, INITIAL_RETRY_DELAY_MS, EMBEDDING_REQUEST_TIMEOUT_MS } from "./constants.ts"
 import { createServiceLog } from "./log.ts"
 
 const log = createServiceLog("embedder-openrouter")
@@ -86,9 +86,12 @@ export class OpenRouterEmbedder {
         const itemTokens = Math.ceil(text.length / 4)
 
         if (itemTokens > this.maxItemTokens) {
-          log.warn(`text at index ${i} exceeds token limit (${itemTokens} > ${this.maxItemTokens}); skipping`)
-          processedIndices.push(i)
-          continue
+          // Never drop a text silently: the caller maps embeddings to texts by
+          // index, so skipping here would shift every subsequent embedding
+          // onto the wrong block. Fail loudly instead.
+          throw new Error(
+            `Text at index ${i} exceeds the embedding token limit (${itemTokens} > ${this.maxItemTokens} tokens)`,
+          )
         }
 
         if (currentBatchTokens + itemTokens <= MAX_BATCH_TOKENS) {
@@ -133,6 +136,7 @@ export class OpenRouterEmbedder {
 
         const response = (await this.embeddingsClient.embeddings.create(
           requestParams as never,
+          { timeout: EMBEDDING_REQUEST_TIMEOUT_MS },
         )) as OpenRouterEmbeddingResponse
 
         const err = response.error

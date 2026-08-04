@@ -347,7 +347,10 @@ export class LanceDBVectorStore {
         let filter = ""
         if (directoryPrefix) {
           const escapedPrefix = this.escapeSqlLikePattern(directoryPrefix)
-          filter = `\`filePath\` LIKE '${escapedPrefix}%'`
+          // Match the exact directory or anything under it. A bare prefix
+          // match (`filePath LIKE 'src%'`) would also return sibling
+          // directories such as `src2/...`.
+          filter = `(\`filePath\` = '${escapedPrefix}') OR (\`filePath\` LIKE '${escapedPrefix}/%')`
         }
 
         let searchQuery = await table.search(queryVector)
@@ -409,23 +412,6 @@ export class LanceDBVectorStore {
         }
       } catch (error) {
         log.error(`failed to remove db directory: ${error instanceof Error ? error.message : String(error)}`)
-        throw error
-      }
-    })
-  }
-
-  async hasIndexedData(): Promise<boolean> {
-    return native(async () => {
-      try {
-        const db = await this.getDb()
-        const table = await this.getTable()
-        const pointCount = await table.countRows()
-        if (pointCount === 0) return false
-        const metadataTable = await db.openTable(this.metadataTableName)
-        const metadataResults = await metadataTable.query().where(`key = '${KEY.complete}'`).toArray()
-        return metadataResults.length > 0 && String(metadataResults[0].value) === "true"
-      } catch (error) {
-        log.error(`failed to check indexed data: ${error instanceof Error ? error.message : String(error)}`)
         throw error
       }
     })

@@ -148,33 +148,3 @@ export function parseMarkdown(content: string): QueryCapture[] {
   // that the consuming code uses (node.startPosition, node.endPosition, node.text, node.parent, name)
   return headerCaptures.flat() as QueryCapture[]
 }
-
-export function formatMarkdownCaptures(captures: QueryCapture[], minSectionLines: number = 4): string | null {
-  if (captures.length === 0) {
-    return null
-  }
-
-  let formattedOutput = ""
-
-  for (let i = 1; i < captures.length; i += 2) {
-    const capture = captures[i]
-    const startLine = capture.node.startPosition.row
-    const endLine = capture.node.endPosition.row
-
-    const sectionLength = endLine - startLine + 1
-    if (sectionLength >= minSectionLines) {
-      let headerLevel = 1
-
-      const headerMatch = capture.name.match(/\.h(\d)$/)
-      if (headerMatch && headerMatch[1]) {
-        headerLevel = parseInt(headerMatch[1])
-      }
-
-      const headerPrefix = "#".repeat(headerLevel)
-
-      formattedOutput += `${startLine}--${endLine} | ${headerPrefix} ${capture.node.text}\n`
-    }
-  }
-
-  return formattedOutput.length > 0 ? formattedOutput : null
-}

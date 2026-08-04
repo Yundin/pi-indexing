@@ -34,6 +34,7 @@ import {
   embeddedTemplateQuery,
   elispQuery,
   elixirQuery,
+  scalaQuery,
 } from "./queries/index.ts"
 
 const require = createRequire(import.meta.url)
@@ -165,7 +166,7 @@ export async function loadRequiredLanguageParsers(filesToParse: string[], source
   for (const ext of extensionsToLoad) {
     let language: LanguageT
     let query: QueryT
-    let parserKey = ext
+    const parserKey = ext
 
     switch (ext) {
       case "js":
@@ -237,6 +238,11 @@ export async function loadRequiredLanguageParsers(filesToParse: string[], source
         language = await loadLanguage("html", sourceDirectory)
         query = new Query(language, htmlQuery)
         break
+      case "htm":
+        // .htm files use the same HTML grammar/query as .html.
+        language = await loadLanguage("html", sourceDirectory)
+        query = new Query(language, htmlQuery)
+        break
       case "ml":
       case "mli":
         language = await loadLanguage("ocaml", sourceDirectory)
@@ -244,7 +250,7 @@ export async function loadRequiredLanguageParsers(filesToParse: string[], source
         break
       case "scala":
         language = await loadLanguage("scala", sourceDirectory)
-        query = new Query(language, luaQuery) // COMPAT: Uses Lua query until Scala is implemented
+        query = new Query(language, scalaQuery)
         break
       case "sol":
         language = await loadLanguage("solidity", sourceDirectory)
@@ -276,7 +282,10 @@ export async function loadRequiredLanguageParsers(filesToParse: string[], source
         break
       case "ejs":
       case "erb":
-        parserKey = "embedded_template"
+        // The embedded_template grammar handles both .ejs and .erb. Store the
+        // parser under the real extension key so CodeParser's lookup by
+        // `path.extname()` ("ejs"/"erb") finds it — a "embedded_template"
+        // key is never looked up and silently disables tree-sitter parsing.
         language = await loadLanguage("embedded_template", sourceDirectory)
         query = new Query(language, embeddedTemplateQuery)
         break

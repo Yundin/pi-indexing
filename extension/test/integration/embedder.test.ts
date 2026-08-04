@@ -53,13 +53,14 @@ test("single batch when texts fit", async () => {
   })
 })
 
-test("items above the token limit are skipped", async () => {
+test("items above the token limit throw instead of silently shifting indices", async () => {
   await withMock({}, async (mock) => {
     const e = embedder()
     const huge = "x".repeat(MAX_ITEM_TOKENS * 4 + 10)
-    const { embeddings } = await e.createEmbeddings(["short text", huge])
-    assert.equal(embeddings.length, 1) // huge one skipped
-    assert.equal(mock.requestCount(), 1)
+    // Skipping the oversized text would silently shift every subsequent
+    // embedding onto the wrong caller block — fail loudly instead.
+    await assert.rejects(() => e.createEmbeddings(["short text", huge]), /exceeds the embedding token limit/)
+    assert.equal(mock.requestCount(), 0) // nothing was sent
   })
 })
 

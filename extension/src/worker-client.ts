@@ -3,6 +3,7 @@
 import { Worker } from "node:worker_threads"
 import type { InitInput, IndexingStatus, LogEntry, Message, Request, Result, VectorStoreSearchResult, WorkerError } from "../shared/protocol.ts"
 import { createServiceLog } from "../worker/log.ts"
+import { RPC_TIMEOUT_MS } from "../worker/constants.ts"
 
 const log = createServiceLog("indexing-worker-client")
 
@@ -101,15 +102,27 @@ function call<T>(state: Channel, request: Omit<Request, "id">, read: (message: R
   const id = state.id++
   const message: Request = { ...request, id }
   return new Promise<T>((resolve, reject) => {
+    // Watchdog: never let a stalled worker hang the caller (e.g. the agent's
+    // semantic_search) forever. Generous enough that legitimate slow
+    // operations (embedding retries, compaction) finish inside it.
+    const timer = setTimeout(() => {
+      state.pending.delete(id)
+      reject(new Error(`Indexing worker request "${message.method}" timed out after ${RPC_TIMEOUT_MS}ms.`))
+    }, RPC_TIMEOUT_MS)
+    timer.unref?.()
     state.pending.set(id, {
       resolve(result) {
+        clearTimeout(timer)
         try {
           resolve(read(result))
         } catch (err) {
           reject(err)
         }
       },
-      reject,
+      reject(err) {
+        clearTimeout(timer)
+        reject(err)
+      },
     })
     state.task.postMessage(message)
   })

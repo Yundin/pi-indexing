@@ -90,6 +90,105 @@ test("oversized single lines become _segment blocks", async () => {
   }
 })
 
+test("swift files use tree-sitter blocks, not fallback chunking", async () => {
+  const p = await createProject({
+    "account.swift": `final class BankAccount: Account {
+  let accountNumber: String
+  var balance: Double = 0.0
+
+  init(accountNumber: String, initialBalance: Double) {
+    self.accountNumber = accountNumber
+    self.balance = initialBalance
+  }
+
+  func deposit(amount: Double) {
+    balance += amount
+  }
+
+  func withdraw(amount: Double) throws {
+    if amount > balance {
+      throw BankError.insufficientFunds
+    }
+    balance -= amount
+  }
+}
+`,
+  })
+  try {
+    const parser = new CodeParser()
+    const blocks = await parser.parseFile(path.join(p.root, "account.swift"))
+    assert.ok(blocks.length >= 3, `expected semantic blocks, got ${blocks.map((b) => b.type)}`)
+    const types = blocks.map((b) => b.type)
+    assert.ok(types.includes("class_declaration"), `types: ${types}`)
+    assert.ok(types.includes("function_declaration"), `types: ${types}`)
+    assert.ok(types.includes("init_declaration"), `types: ${types}`)
+    const cls = blocks.find((b) => b.type === "class_declaration")!
+    assert.equal(cls.start_line, 1)
+    assert.equal(cls.end_line, 20)
+    assert.ok(cls.content.length >= MIN_BLOCK_CHARS)
+  } finally {
+    await p.cleanup()
+  }
+})
+
+test("scala files use tree-sitter blocks, not fallback chunking", async () => {
+  const p = await createProject({
+    "bank.scala": `package com.example.bank
+
+trait Account {
+  def balance: Double
+  def deposit(amount: Double): Unit
+  def withdraw(amount: Double): Unit
+}
+
+class SavingsAccount extends Account {
+  private var _balance: Double = 0.0
+  def balance: Double = _balance
+  def deposit(amount: Double): Unit = { _balance += amount }
+}
+
+object Bank {
+  val name: String = "MyBank"
+  def open(initial: Double): SavingsAccount = new SavingsAccount()
+}
+`,
+  })
+  try {
+    const parser = new CodeParser()
+    const blocks = await parser.parseFile(path.join(p.root, "bank.scala"))
+    const types = blocks.map((b) => b.type)
+    assert.ok(types.includes("class_definition"), `types: ${types}`)
+    assert.ok(types.includes("trait_definition"), `types: ${types}`)
+    assert.ok(types.includes("function_definition"), `types: ${types}`)
+    assert.ok(types.includes("object_definition"), `types: ${types}`)
+    const cls = blocks.find((b) => b.type === "class_definition")!
+    assert.equal(cls.start_line, 9)
+    assert.equal(cls.end_line, 13)
+    assert.equal(cls.identifier, "SavingsAccount")
+  } finally {
+    await p.cleanup()
+  }
+})
+
+test("htm files use the HTML grammar, not fallback chunking", async () => {
+  const p = await createProject({
+    "page.htm": `<div class="card">
+  <h1>Welcome to the platform</h1>
+  <p>This is a long paragraph of explanatory text that goes well beyond the minimum block size so the element node is captured and indexed as a semantic block.</p>
+</div>
+`,
+  })
+  try {
+    const parser = new CodeParser()
+    const blocks = await parser.parseFile(path.join(p.root, "page.htm"))
+    const types = blocks.map((b) => b.type)
+    assert.ok(types.includes("element"), `types: ${types}`)
+    assert.ok(!types.includes("fallback_chunk"), `expected no fallback chunks, got ${types}`)
+  } finally {
+    await p.cleanup()
+  }
+})
+
 test("yaml/unsupported languages use fallback chunking", async () => {
   assert.equal(shouldUseFallbackChunking(".yaml"), true)
   assert.equal(shouldUseFallbackChunking(".yml"), true)

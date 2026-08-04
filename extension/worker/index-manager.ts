@@ -26,6 +26,17 @@ const log = createServiceLog("indexing-manager")
 
 const EMBEDDING_DIMENSION = 1536 // openai/text-embedding-3-small
 
+/**
+ * True when a LanceDB error indicates a damaged dataset (missing data files,
+ * broken manifest) rather than a transient I/O failure. Only corruption
+ * warrants wiping and rebuilding the index; transient errors must not destroy
+ * a healthy dataset.
+ */
+function isLikelyCorruption(err: unknown): boolean {
+  const message = err instanceof Error ? err.message : String(err)
+  return /not found|missing|corrupt|manifest|fragment|data file/i.test(message)
+}
+
 function toPosix(value: string): string {
   return value.replaceAll("\\", "/")
 }
@@ -95,11 +106,9 @@ export class CodeIndexManager {
 
   /**
    * Initializes services and starts a full scan in the background.
-   * @returns requiresRestart — true when the LanceDB index had to be recreated
-   *   (embedding profile changed), meaning the cache was reset as well.
    */
-  async initialize(input: InitInput): Promise<{ requiresRestart: boolean }> {
-    if (this.disposed) return { requiresRestart: false }
+  async initialize(input: InitInput): Promise<void> {
+    if (this.disposed) return
     const cfg = input.config
     this.config = {
       model: cfg.model,
@@ -111,7 +120,7 @@ export class CodeIndexManager {
 
     if (!this.apiKey) {
       this.stateManager.setSystemState("Error", "OpenRouter API key is not configured. Run /login to add an OpenRouter key.")
-      return { requiresRestart: false }
+      return
     }
 
     // Acquire the cross-process lock before creating any services — the
@@ -122,7 +131,7 @@ export class CodeIndexManager {
       await this.setupReadOnlySearch().catch((err) => {
         log.warn(`read-only search setup failed: ${err instanceof Error ? err.message : String(err)}`)
       })
-      return { requiresRestart: false }
+      return
     }
 
     try {
@@ -131,12 +140,11 @@ export class CodeIndexManager {
       const message = err instanceof Error ? err.message : String(err)
       log.error(`failed to initialize: ${message}`)
       this.stateManager.setSystemState("Error", `Failed to initialize: ${message}`)
-      return { requiresRestart: false }
+      return
     }
 
     // Fire and forget: indexing is a long-running background process.
     void this.startIndexing("background")
-    return { requiresRestart: false }
   }
 
   /**
@@ -237,11 +245,17 @@ export class CodeIndexManager {
     try {
       created = await vectorStore.initialize()
     } catch (err) {
-      // Corrupted index (e.g. from a previous crash mid-write): rebuild from scratch.
       const message = err instanceof Error ? err.message : String(err)
-      log.warn(`LanceDB store failed to open (${message}); rebuilding index`)
-      await vectorStore.clearIndexData().catch(() => {})
-      created = await vectorStore.initialize()
+      if (isLikelyCorruption(err)) {
+        // Corrupted index (e.g. from a previous crash mid-write): rebuild from scratch.
+        log.warn(`LanceDB store is corrupt (${message}); rebuilding index`)
+        await vectorStore.clearIndexData().catch(() => {})
+        created = await vectorStore.initialize()
+      } else {
+        // Transient failure (disk/permissions/lock contention): never wipe a
+        // healthy dataset — surface the error so the user can retry.
+        throw new Error(`LanceDB store failed to open (${message}); existing index preserved`)
+      }
     }
     if (created) {
       // Embedding profile changed (or first run): cached hashes are meaningless.

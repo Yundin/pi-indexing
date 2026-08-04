@@ -1,6 +1,5 @@
 // Main-thread config: read/write .pi/indexing/config.json + .gitignore auto-rule.
 import { mkdir, readFile, writeFile, rename } from "node:fs/promises"
-import { existsSync } from "node:fs"
 import path from "node:path"
 import { CONFIG_DIR_NAME } from "@earendil-works/pi-coding-agent"
 import { defaultConfig, normalizeConfig, type IndexingConfig } from "../shared/config.ts"
@@ -56,8 +55,4 @@ export async function ensureIndexingGitIgnored(cwd: string): Promise<boolean> {
   const normalized = content.endsWith("\n") ? content : content.length > 0 ? `${content}\n` : content
   await writeFile(gitignorePath, `${normalized}${GITIGNORE_RULE}\n`, "utf8")
   return !existing || !alreadyIgnored
-}
-
-export function indexDirExists(cwd: string): boolean {
-  return existsSync(indexingDir(cwd))
 }

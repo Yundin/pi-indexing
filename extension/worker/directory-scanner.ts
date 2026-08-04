@@ -78,14 +78,6 @@ export class DirectoryScanner {
     this.cancelled = true
   }
 
-  get isCancelled(): boolean {
-    return this.cancelled
-  }
-
-  updateBatchSegmentThreshold(newThreshold: number): void {
-    this.batchSegmentThreshold = newThreshold
-  }
-
   async scanDirectory(
     directory: string,
     callbacks?: ScanCallbacks,
@@ -122,21 +114,26 @@ export class DirectoryScanner {
     let currentBatchBlocks: CodeBlock[] = []
     let currentBatchTexts: string[] = []
     let batchFileInfos: Array<{ filePath: string; fileHash: string; isNew: boolean }> = []
-    const batched = new Map<string, string>()
+    let failedBatches = 0
     let batchPromiseChain: Promise<void> = Promise.resolve()
 
     const queueBatch = (blocks: CodeBlock[], texts: string[], infos: Array<{ filePath: string; fileHash: string; isNew: boolean }>) => {
-      batchPromiseChain = batchPromiseChain.then(() => this.processBatch(blocks, texts, infos, commitBatchCache))
-      return batchPromiseChain.catch((err) => {
-        log.error(`batch failed: ${err instanceof Error ? err.message : String(err)}`)
-      })
+      // Keep the chain alive on failure: a rejected chain would silently skip
+      // every subsequently queued batch (the scan would report success with a
+      // truncated index). Failures are counted and surfaced at the end.
+      batchPromiseChain = batchPromiseChain
+        .then(() => this.processBatch(blocks, texts, infos, commitBatchCache))
+        .catch((err) => {
+          failedBatches++
+          log.error(`batch failed: ${err instanceof Error ? err.message : String(err)}`)
+        })
+      return batchPromiseChain
     }
 
     /** Called after a batch is successfully embedded and upserted. */
     const commitBatchCache = (infos: Array<{ filePath: string; fileHash: string; isNew: boolean }>) => {
       for (const info of infos) {
         this.cacheManager.updateHash(info.filePath, info.fileHash)
-        batched.delete(info.filePath)
       }
     }
 
@@ -247,7 +244,7 @@ export class DirectoryScanner {
       return { processed: processedCount, skipped: skippedCount, totalBlockCount }
     }
 
-    await batchPromiseChain.catch(() => {})
+    await batchPromiseChain
 
     // Handle deleted / no-longer-supported files
     const oldHashes = this.cacheManager.getAllHashes()
@@ -264,6 +261,11 @@ export class DirectoryScanner {
 
     await this.cacheManager.flush()
     log.info(`scan complete: ${processedCount} processed, ${skippedCount} skipped, ${totalBlockCount} blocks`)
+    if (failedBatches > 0) {
+      // Never report success when part of the index is missing — surface the
+      // failure so the caller can show an Error status and the user can retry.
+      throw new Error(`Indexing completed with ${failedBatches} failed batch(es); the index may be incomplete`)
+    }
     return { processed: processedCount, skipped: skippedCount, totalBlockCount }
   }
 

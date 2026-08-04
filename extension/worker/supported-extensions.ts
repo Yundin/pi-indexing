@@ -29,8 +29,6 @@ export const fallbackExtensions = [
   ".yaml",
   ".yml",
   ".rst",
-  ".scala",
-  ".swift",
 ]
 
 export function shouldUseFallbackChunking(extension: string): boolean {
