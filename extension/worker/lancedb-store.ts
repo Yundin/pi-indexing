@@ -439,12 +439,23 @@ export class LanceDBVectorStore {
     await metadataTable.add([{ key, value: String(value) }])
   }
 
+  /**
+   * Writes the embedding profile as a single delete+add instead of one
+   * delete+add per key: every write creates a new metadata-table version, and
+   * this runs on every scan and incremental batch — batching keeps the
+   * metadata version log from growing ~5x faster than necessary.
+   */
   private async persistEmbeddingProfile(metadataTable: Table): Promise<void> {
-    await this.upsertMetadata(metadataTable, KEY.schema, SCHEMA)
-    await this.upsertMetadata(metadataTable, KEY.provider, this.profile.provider)
-    await this.upsertMetadata(metadataTable, KEY.model, this.profile.modelId)
-    await this.upsertMetadata(metadataTable, KEY.dimension, this.profile.dimension)
-    await this.upsertMetadata(metadataTable, KEY.size, this.vectorSize)
+    const entries = [
+      { key: KEY.schema, value: SCHEMA },
+      { key: KEY.provider, value: this.profile.provider },
+      { key: KEY.model, value: this.profile.modelId },
+      { key: KEY.dimension, value: String(this.profile.dimension) },
+      { key: KEY.size, value: String(this.vectorSize) },
+    ]
+    const escapedKeys = entries.map((entry) => `'${entry.key}'`).join(", ")
+    await metadataTable.delete(`key IN (${escapedKeys})`)
+    await metadataTable.add(entries)
   }
 
   async markIndexingComplete(): Promise<void> {
@@ -465,16 +476,23 @@ export class LanceDBVectorStore {
     })
   }
 
-  async optimizeTable(): Promise<void> {
+  /**
+   * Compacts and cleans up old versions of the vector table AND the companion
+   * metadata table. The metadata table records the embedding profile and the
+   * completion flag on every scan / incremental batch; without compaction here
+   * it accumulates a version per write (delete+add per key) and can grow to
+   * dwarf the vector data. cleanupOlderThan defaults to a 60s margin so a
+   * version created just before compaction is never pruned while an in-flight
+   * reader might still reference it.
+   */
+  async optimizeTable(cleanupOlderThan: Date = new Date(Date.now() - 60_000)): Promise<void> {
     return native(async () => {
       try {
-        const table = await this.getTable()
-        await table.optimize({
-          // Margin so a version created just before compaction is never pruned
-          // while an in-flight reader might still reference it.
-          cleanupOlderThan: new Date(Date.now() - 60_000),
-          deleteUnverified: false,
-        })
+        const options = { cleanupOlderThan, deleteUnverified: false }
+        await (await this.getTable()).optimize(options)
+        const db = await this.getDb()
+        const metadataTable = await db.openTable(this.metadataTableName)
+        await metadataTable.optimize(options)
         log.info("optimized LanceDB table")
       } catch (error) {
         log.error(`optimize failed: ${error instanceof Error ? error.message : String(error)}`)
