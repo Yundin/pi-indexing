@@ -1,0 +1,29 @@
+{
+  "name": "pi-codebase-indexing",
+  "version": "0.1.0",
+  "description": "Semantic codebase indexing for pi: tree-sitter parsing, OpenRouter embeddings, LanceDB vector search, incremental updates.",
+  "type": "module",
+  "license": "MIT",
+  "scripts": {
+    "test": "node --test --test-concurrency=1 \"test/**/*.test.ts\""
+  },
+  "dependencies": {
+    "@lancedb/lancedb": "^0.33.0",
+    "chokidar": "^5.0.0",
+    "glob": "^11.0.2",
+    "ignore": "^7.0.6",
+    "minimatch": "^10.2.6",
+    "openai": "^7.3.0",
+    "tree-sitter-wasms": "^0.1.13",
+    "web-tree-sitter": "^0.25.10"
+  },
+  "pi": {
+    "extensions": [
+      "./index.ts"
+    ]
+  },
+  "devDependencies": {
+    "@earendil-works/pi-coding-agent": "^0.83.0",
+    "typebox": "^1.3.10"
+  }
+}

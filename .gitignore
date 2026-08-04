@@ -1,0 +1,7 @@
+.pi/
+node_modules/
+node_modules.bun
+.bun/
+.DS_Store
+*.log
+.env*

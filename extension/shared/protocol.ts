@@ -1,0 +1,67 @@
+// Worker RPC protocol, adapted from Kilo Code's indexing-worker-protocol.ts (MIT).
+// See LICENSE / NOTICE for attribution.
+
+export type IndexingConfigInput = {
+  model: string
+  searchMinScore: number
+  searchMaxResults: number
+  embeddingBatchSize: number
+}
+
+export type InitInput = {
+  /** absolute path of the workspace being indexed */
+  directory: string
+  /** root directory used for relative path normalization (same as directory in v1) */
+  root: string
+  /** indexing config (model, thresholds, batch sizes) */
+  config: IndexingConfigInput
+  /** OpenRouter API key, resolved in the main thread from pi auth */
+  apiKey?: string
+}
+
+export type VectorStoreSearchResult = {
+  id: string
+  score: number
+  payload: {
+    filePath: string
+    fileHash: string
+    codeChunk: string
+    startLine: number
+    endLine: number
+  }
+}
+
+export type IndexingStatus = {
+  state: "Disabled" | "In Progress" | "Complete" | "Error" | "Standby" | "Locked"
+  message: string
+  processedFiles: number
+  totalFiles: number
+  percent: number
+}
+
+export type LogEntry = {
+  level: "debug" | "info" | "warn" | "error"
+  message: string
+}
+
+export type WorkerError = {
+  message: string
+}
+
+export type Request =
+  | { type: "request"; id: number; key: string; method: "init"; input: InitInput }
+  | { type: "request"; id: number; key: string; method: "search"; input: { query: string; directoryPrefix?: string } }
+  | { type: "request"; id: number; key: string; method: "dispose"; input: undefined }
+
+export type Result =
+  | { type: "result"; id: number; method: "init"; ok: true; value: IndexingStatus }
+  | { type: "result"; id: number; method: "search"; ok: true; value: VectorStoreSearchResult[] }
+  | { type: "result"; id: number; method: "dispose"; ok: true; value: undefined }
+  | { type: "result"; id: number; method: Request["method"]; ok: false; error: string }
+
+export type Event =
+  | { type: "event"; key?: string; event: "status"; data: IndexingStatus }
+  | { type: "event"; key?: string; event: "log"; data: LogEntry }
+  | { type: "event"; key?: string; event: "error"; data: WorkerError }
+
+export type Message = Result | Event

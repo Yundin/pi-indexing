@@ -1,0 +1,247 @@
+// codebase-indexing + semantic-search specs: the full worker pipeline against
+// a mock embedder — scan, index, search, incremental updates, persistence,
+// filtering, statuses, error handling.
+import { test } from "node:test"
+import assert from "node:assert/strict"
+import path from "node:path"
+import { WorkerHarness } from "../helpers/worker-harness.ts"
+import { createProject, makeInit, SAMPLE_FILES, type TempProject } from "../helpers/fixtures.ts"
+import { startMockOpenRouter, type MockOpenRouter } from "../helpers/mock-openrouter.ts"
+
+type Ctx = { mock: MockOpenRouter; project: TempProject; worker: WorkerHarness }
+const ctxs: Ctx[] = []
+
+async function withPipeline(
+  files: Record<string, string> = SAMPLE_FILES,
+  fn: (ctx: Ctx) => Promise<void>,
+  initOverrides: Record<string, unknown> = {},
+) {
+  const mock = await startMockOpenRouter()
+  const prev = process.env.PI_EMBEDDING_BASE_URL
+  process.env.PI_EMBEDDING_BASE_URL = mock.url
+  // env must be set BEFORE spawning the worker: worker threads snapshot env.
+  const project = await createProject(files)
+  const worker = WorkerHarness.spawn()
+  const ctx = { mock, project, worker }
+  ctxs.push(ctx)
+  try {
+    await fn(ctx)
+  } finally {
+    if (prev === undefined) delete process.env.PI_EMBEDDING_BASE_URL
+    else process.env.PI_EMBEDDING_BASE_URL = prev
+    await worker.terminate().catch(() => {})
+    await project.cleanup()
+    await mock.close()
+  }
+}
+
+async function initAndComplete(ctx: Ctx, overrides: Record<string, unknown> = {}) {
+  const status = await ctx.worker.init(ctx.project.root, makeInit(ctx.project.root, "test-key", overrides))
+  await ctx.worker.waitForState("Complete")
+  return status
+}
+
+async function searchFinds(ctx: Ctx, query: string, predicate: (filePath: string) => boolean) {
+  const results = await ctx.worker.search(ctx.project.root, query)
+  return results.some((r) => predicate(r.payload.filePath))
+}
+
+/** Polls search until the predicate matches (or timeout) — robust against
+ * watcher debounce and incremental processing timing. */
+async function waitForSearch(
+  ctx: Ctx,
+  query: string,
+  predicate: (filePath: string) => boolean,
+  timeoutMs = 20_000,
+): Promise<boolean> {
+  const deadline = Date.now() + timeoutMs
+  while (Date.now() < deadline) {
+    if (await searchFinds(ctx, query, predicate)) return true
+    await new Promise((r) => setTimeout(r, 400))
+  }
+  return searchFinds(ctx, query, predicate)
+}
+
+/** Polls search until the predicate no longer matches (stale content gone). */
+async function waitForGone(
+  ctx: Ctx,
+  query: string,
+  predicate: (filePath: string) => boolean,
+  timeoutMs = 20_000,
+): Promise<boolean> {
+  const deadline = Date.now() + timeoutMs
+  while (Date.now() < deadline) {
+    if (!(await searchFinds(ctx, query, predicate))) return true
+    await new Promise((r) => setTimeout(r, 400))
+  }
+  return !(await searchFinds(ctx, query, predicate))
+}
+
+test("fresh scan indexes supported files and search finds them by meaning", async () => {
+  await withPipeline(SAMPLE_FILES, async (ctx) => {
+    await initAndComplete(ctx)
+    assert.ok(await searchFinds(ctx, "multiply Calculator", (f) => f.endsWith("math.ts")))
+    assert.ok(await searchFinds(ctx, "unique id prefix generator", (f) => f.endsWith("utils.ts")))
+    assert.ok(await searchFinds(ctx, "sample project indexing tests", (f) => f.endsWith("README.md")))
+  })
+})
+
+test("unsupported extensions (txt) are not indexed", async () => {
+  await withPipeline(SAMPLE_FILES, async (ctx) => {
+    await initAndComplete(ctx)
+    const found = await searchFinds(ctx, "plain text file", (f) => f.endsWith("notes.txt"))
+    assert.equal(found, false)
+  })
+})
+
+test("gitignored, binary and oversized files are excluded", async () => {
+  const files: Record<string, string> = {
+    "src/ok.ts": "export function visibleMarker(): string {\n  return 'visible-value';\n}\n",
+    ".gitignore": "secrets/\n",
+    "secrets/hidden.ts": "export function HIDDEN_SECRET_KEY(): string { return 'topsecret-value'; }\n",
+    "bin/blob.ts": "export const blob = '\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000binary'\n",
+  }
+  await withPipeline(files, async (ctx) => {
+    // oversized file (>1MB)
+    await ctx.project.write("src/huge.ts", `export const huge = "${"h".repeat(1_100_000)}"\n`)
+    await initAndComplete(ctx)
+    assert.ok(await searchFinds(ctx, "visibleMarker visible", (f) => f.endsWith("ok.ts")))
+    assert.equal(await searchFinds(ctx, "HIDDEN_SECRET_KEY topsecret", (f) => f.includes("secrets")), false)
+    assert.equal(await searchFinds(ctx, "binary blob", (f) => f.endsWith("blob.ts")), false)
+    assert.equal(await searchFinds(ctx, "huge string", (f) => f.endsWith("huge.ts")), false)
+  })
+})
+
+test("index persists across re-init (LanceDB reuse, cache-skip)", async () => {
+  await withPipeline(SAMPLE_FILES, async (ctx) => {
+    await initAndComplete(ctx)
+    await ctx.worker.dispose(ctx.project.root)
+    ctx.worker.clearStatuses()
+    await initAndComplete(ctx)
+    // second run: data came from disk, no re-embedding needed
+    assert.ok(await searchFinds(ctx, "multiply Calculator", (f) => f.endsWith("math.ts")))
+  })
+})
+
+test("cached re-init does not flash In Progress (deferred progress)", async () => {
+  await withPipeline(SAMPLE_FILES, async (ctx) => {
+    await initAndComplete(ctx)
+    await ctx.worker.dispose(ctx.project.root)
+    ctx.worker.clearStatuses()
+    await initAndComplete(ctx)
+    const seq = ctx.worker.statusSequence()
+    assert.ok(!seq.some((s) => s.startsWith("In Progress")), `no In Progress flash, got: ${seq.join(", ")}`)
+    assert.ok(seq.some((s) => s.startsWith("Complete")), `reached Complete, got: ${seq.join(", ")}`)
+  })
+})
+
+test("fresh scan shows progress from the first processed file", async () => {
+  const many: Record<string, string> = {}
+  for (let i = 0; i < 12; i++) many[`src/f${i}.ts`] = `export function fn${i}(): number { return ${i}; }\n`.repeat(3)
+  await withPipeline(many, async (ctx) => {
+    await initAndComplete(ctx)
+    const seq = ctx.worker.statusSequence()
+    assert.ok(seq.some((s) => s.startsWith("In Progress")), `fresh scan shows progress, got: ${seq.join(", ")}`)
+    assert.ok(seq.some((s) => s.startsWith("Complete")))
+  })
+})
+
+test("incremental add/change/unlink update the index", async () => {
+  await withPipeline(SAMPLE_FILES, async (ctx) => {
+    await initAndComplete(ctx)
+
+    // add
+    await ctx.project.write("src/new.ts", "export function brandNewFeature(): string { return 'fresh-value'; }\n")
+    assert.ok(await waitForSearch(ctx, "brandNewFeature fresh", (f) => f.endsWith("new.ts")))
+
+    // change
+    await ctx.project.write("src/utils.ts", "export function turboBoost(level: number): number { return level * 100; }\n")
+    assert.ok(await waitForSearch(ctx, "turboBoost level", (f) => f.endsWith("utils.ts")))
+    assert.ok(await waitForGone(ctx, "unique id prefix generator", (f) => f.endsWith("utils.ts")))
+
+    // unlink
+    await ctx.project.remove("src/math.ts")
+    assert.ok(await waitForGone(ctx, "multiply Calculator", (f) => f.endsWith("math.ts")))
+  })
+})
+
+test("incremental updates report progress", async () => {
+  await withPipeline(SAMPLE_FILES, async (ctx) => {
+    await initAndComplete(ctx)
+    ctx.worker.clearStatuses()
+    await ctx.project.write("src/inc1.ts", "export function alphaOne(): number { return 1; }\n")
+    await ctx.project.write("src/inc2.ts", "export function alphaTwo(): number { return 2; }\n")
+    await ctx.worker.waitForState("Complete", 30_000)
+    const seq = ctx.worker.statusSequence()
+    assert.ok(seq.some((s) => s.startsWith("In Progress")), `incremental progress shown, got: ${seq.join(", ")}`)
+  })
+})
+
+test("files created mid-scan are indexed afterwards (gated incremental)", async () => {
+  const many: Record<string, string> = {}
+  for (let i = 0; i < 30; i++) many[`src/f${i}.ts`] = `export function midScanFn${i}(x: number): number { return x + ${i}; }\n`.repeat(4)
+  await withPipeline(many, async (ctx) => {
+    await ctx.worker.init(ctx.project.root, makeInit(ctx.project.root, "test-key"))
+    // create the file while the initial scan is still running
+    await new Promise((r) => setTimeout(r, 400))
+    await ctx.project.write("src/midscan.ts", "export function midScanTurbine(): string { return 'spin-value'; }\n")
+    await ctx.worker.waitForState("Complete", 60_000)
+    // the pending incremental update is applied right after the scan's Complete
+    assert.ok(await waitForSearch(ctx, "midScanTurbine spin", (f) => f.endsWith("midscan.ts"), 30_000))
+    assert.ok(!ctx.worker.errors.some((e) => e.includes("lance error")), `no lance errors: ${ctx.worker.errors}`)
+  })
+})
+
+test("search is limited to the requested subdirectory", async () => {
+  await withPipeline(
+    {
+      ...SAMPLE_FILES,
+      "lib/helper.ts": "export function libHelper(): number {\n  return 7;\n}\n\nexport function libHelperExtra(): number {\n  return 77;\n}\n",
+      "lib/util.ts": "export function libUtil(): number {\n  return 8;\n}\n\nexport function libUtilExtra(): number {\n  return 88;\n}\n",
+    },
+    async (ctx) => {
+      await initAndComplete(ctx)
+      const results = await ctx.worker.search(ctx.project.root, "lib helper utility", "lib")
+      assert.ok(results.length > 0)
+      assert.ok(results.every((r) => r.payload.filePath.startsWith("lib")), `all under lib: ${results.map((r) => r.payload.filePath)}`)
+    },
+  )
+})
+
+test("search returns no results for unrelated queries", async () => {
+  await withPipeline(SAMPLE_FILES, async (ctx) => {
+    await initAndComplete(ctx)
+    const results = await ctx.worker.search(ctx.project.root, "zxvqwpmldkfjghbnrt")
+    assert.equal(results.length, 0)
+  })
+})
+
+test("missing API key -> Error status, no indexing", async () => {
+  await withPipeline(SAMPLE_FILES, async (ctx) => {
+    const status = await ctx.worker.init(ctx.project.root, makeInit(ctx.project.root, undefined))
+    assert.equal(status.state, "Error")
+    assert.match(status.message, /API key/)
+    // no index written
+    const results = await ctx.worker.search(ctx.project.root, "multiply")
+    assert.equal(results.length, 0)
+  })
+})
+
+test("embedding failure surfaces as Error status", async () => {
+  // stop the mock before init → validation fails → Error state
+  const mock = await startMockOpenRouter()
+  const prev = process.env.PI_EMBEDDING_BASE_URL
+  process.env.PI_EMBEDDING_BASE_URL = mock.url
+  await mock.close() // no server behind the URL now
+  const project = await createProject(SAMPLE_FILES)
+  const worker = WorkerHarness.spawn()
+  try {
+    const status = await worker.init(project.root, makeInit(project.root, "test-key"))
+    assert.equal(status.state, "Error")
+  } finally {
+    if (prev === undefined) delete process.env.PI_EMBEDDING_BASE_URL
+    else process.env.PI_EMBEDDING_BASE_URL = prev
+    await worker.terminate().catch(() => {})
+    await project.cleanup()
+  }
+})

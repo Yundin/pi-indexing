@@ -1,0 +1,529 @@
+// CodeIndexManager: orchestrates scanning, parsing, embedding, storage and
+// incremental updates inside the worker. Adapted from Kilo Code (MIT).
+import { createHash } from "node:crypto"
+import path from "node:path"
+import fs from "node:fs"
+import { readFile } from "node:fs/promises"
+import { CodeIndexStateManager, normalizeIndexingStatus } from "./state-manager.ts"
+import type { StatusSnapshot } from "./state-manager.ts"
+import { CacheManager } from "./cache-manager.ts"
+import { CodeParser } from "./code-parser.ts"
+import { OpenRouterEmbedder } from "./embedder.ts"
+import { LanceDBVectorStore } from "./lancedb-store.ts"
+import { DirectoryScanner } from "./directory-scanner.ts"
+import { FileWatcher } from "./file-watcher.ts"
+import { loadIgnore, type IgnoreMatcher } from "./ignore.ts"
+import { scannerExtensions } from "./supported-extensions.ts"
+import { CODE_BLOCK_NAMESPACE, MAX_FILE_SIZE_BYTES, PROGRESS_DEBOUNCE_MS, LOCK_RETRY_INTERVAL_MS, LOCK_RETRY_MAX_MS, INCREMENTAL_OPTIMIZE_INTERVAL } from "./constants.ts"
+import { isBinary } from "./is-binary.ts"
+import { uuidv5 } from "./uuid.ts"
+import type { IndexingConfigInput, InitInput, VectorStoreSearchResult } from "../shared/protocol.ts"
+import type { CodeBlock } from "./code-parser.ts"
+import { createServiceLog } from "./log.ts"
+import { acquireProjectLock, type LockHandle } from "./lock.ts"
+
+const log = createServiceLog("indexing-manager")
+
+const EMBEDDING_DIMENSION = 1536 // openai/text-embedding-3-small
+
+function toPosix(value: string): string {
+  return value.replaceAll("\\", "/")
+}
+
+function relativePath(root: string, filePath: string): string {
+  return toPosix(path.relative(root, filePath))
+}
+
+export class CodeIndexManager {
+  readonly workspacePath: string
+  private readonly stateManager = new CodeIndexStateManager()
+  private cacheManager: CacheManager | undefined
+  private vectorStore: LanceDBVectorStore | undefined
+  private embedder: OpenRouterEmbedder | undefined
+  private scanner: DirectoryScanner | undefined
+  private watcher: FileWatcher | undefined
+  private ignoreInstance: IgnoreMatcher | undefined
+  private config: IndexingConfigInput | undefined
+  private apiKey: string | undefined
+  private disposed = false
+  private scanning = false
+  private parser = new CodeParser()
+  private pendingIncremental = new Map<string, "add" | "change" | "unlink">()
+  private statusListeners = new Set<(status: StatusSnapshot) => void>()
+  private lock: LockHandle | undefined
+  private lockRetryTimer: ReturnType<typeof setTimeout> | undefined
+  private lockRetryAttempt = 0
+  private incrementalBatches = 0
+  private readonly optimizeInterval: number
+  private readonly cacheDirectory: string
+
+  constructor(
+    workspacePath: string,
+    cacheDirectory: string,
+  ) {
+    this.workspacePath = workspacePath
+    this.cacheDirectory = cacheDirectory
+    const envInterval = Number(process.env.PI_INDEXING_OPTIMIZE_INTERVAL)
+    this.optimizeInterval = Number.isFinite(envInterval) && envInterval > 0 ? envInterval : INCREMENTAL_OPTIMIZE_INTERVAL
+    // indexing state lives under <project>/.pi/indexing
+  }
+
+  get onProgressUpdate() {
+    return {
+      on: (listener: (status: StatusSnapshot) => void): (() => void) => {
+        this.statusListeners.add(listener)
+        this.stateManager.onProgressUpdate.on(listener)
+        return () => {
+          this.statusListeners.delete(listener)
+        }
+      },
+    }
+  }
+
+  get isFeatureEnabled(): boolean {
+    return Boolean(this.config && this.apiKey)
+  }
+
+  getCurrentStatus() {
+    const status = this.stateManager.getCurrentStatus()
+    return { ...status, workspacePath: this.workspacePath }
+  }
+
+  getStatus(): ReturnType<typeof normalizeIndexingStatus> {
+    return normalizeIndexingStatus(this.stateManager.getCurrentStatus())
+  }
+
+  /**
+   * Initializes services and starts a full scan in the background.
+   * @returns requiresRestart — true when the LanceDB index had to be recreated
+   *   (embedding profile changed), meaning the cache was reset as well.
+   */
+  async initialize(input: InitInput): Promise<{ requiresRestart: boolean }> {
+    if (this.disposed) return { requiresRestart: false }
+    const cfg = input.config
+    this.config = {
+      model: cfg.model,
+      searchMinScore: cfg.searchMinScore,
+      searchMaxResults: cfg.searchMaxResults,
+      embeddingBatchSize: cfg.embeddingBatchSize,
+    }
+    this.apiKey = input.apiKey
+
+    if (!this.apiKey) {
+      this.stateManager.setSystemState("Error", "OpenRouter API key is not configured. Run /login to add an OpenRouter key.")
+      return { requiresRestart: false }
+    }
+
+    // Acquire the cross-process lock before creating any services — the
+    // watcher must not run while another process is writing to the dataset.
+    if (!(await this.tryAcquireLock())) {
+      // While locked we still bring up read-only search services so the agent
+      // can use semantic_search against the existing index.
+      await this.setupReadOnlySearch().catch((err) => {
+        log.warn(`read-only search setup failed: ${err instanceof Error ? err.message : String(err)}`)
+      })
+      return { requiresRestart: false }
+    }
+
+    try {
+      await this.recreateServices()
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err)
+      log.error(`failed to initialize: ${message}`)
+      this.stateManager.setSystemState("Error", `Failed to initialize: ${message}`)
+      return { requiresRestart: false }
+    }
+
+    // Fire and forget: indexing is a long-running background process.
+    void this.startIndexing("background")
+    return { requiresRestart: false }
+  }
+
+  /**
+   * Acquires the cross-process lock for this project's dataset. Returns false
+   * (and sets a Locked status) when another live pi process is indexing it.
+   * When locked, a retry timer is armed so indexing starts automatically once
+   * the owning session releases the lock.
+   */
+  private async tryAcquireLock(): Promise<boolean> {
+    const result = await acquireProjectLock(this.cacheDirectory)
+    if (result !== undefined && !("locked" in result)) {
+      this.lock = result
+      this.lockRetryAttempt = 0
+      return true
+    }
+    const ownerPid = result !== undefined && "locked" in result ? result.ownerPid : undefined
+    const message =
+      ownerPid !== undefined
+        ? `Indexing is running in another pi session (pid ${ownerPid}).`
+        : "Indexing is running in another pi session."
+    this.stateManager.setSystemState("Locked", message)
+    this.scheduleLockRetry()
+    return false
+  }
+
+  private scheduleLockRetry(): void {
+    if (this.disposed || this.lock) return
+    if (this.lockRetryTimer) clearTimeout(this.lockRetryTimer)
+    const delay = Math.min(LOCK_RETRY_INTERVAL_MS * Math.pow(2, this.lockRetryAttempt), LOCK_RETRY_MAX_MS)
+    this.lockRetryAttempt++
+    this.lockRetryTimer = setTimeout(() => {
+      this.lockRetryTimer = undefined
+      void this.retryLockAcquisition()
+    }, delay)
+  }
+
+  /** Re-checks the lock; on success, builds services and starts indexing. */
+  private async retryLockAcquisition(): Promise<void> {
+    if (this.disposed || this.lock || this.scanning) return
+    const result = await acquireProjectLock(this.cacheDirectory)
+    if (this.disposed) return
+    if (result === undefined || "locked" in result) {
+      this.scheduleLockRetry()
+      return
+    }
+    this.lock = result
+    this.lockRetryAttempt = 0
+    log.info("project lock acquired; starting indexing")
+    try {
+      await this.recreateServices()
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err)
+      log.error(`failed to initialize after lock acquired: ${message}`)
+      this.stateManager.setSystemState("Error", `Failed to initialize: ${message}`)
+      return
+    }
+    void this.startIndexing("background")
+  }
+
+  /**
+   * Sets up embedder + read-only vector store so search works while the
+   * project is locked by another session. No watcher/scanner/cache.
+   */
+  private async setupReadOnlySearch(): Promise<void> {
+    if (!this.config || !this.apiKey) return
+    if (this.embedder && this.vectorStore) return // already provisioned
+    const embedder = new OpenRouterEmbedder(this.apiKey, this.config.model)
+    const store = new LanceDBVectorStore(this.workspacePath, EMBEDDING_DIMENSION, path.join(this.cacheDirectory, "lancedb"))
+    const ok = await store.openReadOnly()
+    if (!ok) {
+      log.info("read-only search unavailable: index does not exist yet")
+      await store.close().catch(() => {})
+      return
+    }
+    this.embedder = embedder
+    this.vectorStore = store
+    log.info("read-only search available while locked")
+  }
+
+  private async recreateServices(): Promise<void> {
+    if (!this.config || !this.apiKey) throw new Error("indexing not configured")
+
+    const cacheDirectory = this.cacheDirectory
+    if (!this.cacheManager) {
+      this.cacheManager = new CacheManager(cacheDirectory, this.workspacePath)
+      await this.cacheManager.initialize()
+    }
+
+    const embedder = new OpenRouterEmbedder(this.apiKey, this.config.model)
+    const validation = await embedder.validateConfiguration()
+    if (!validation.valid) {
+      this.stateManager.setSystemState("Error", `Embedder configuration invalid: ${validation.error}`)
+      throw new Error(`Embedder configuration invalid: ${validation.error}`)
+    }
+
+    const vectorStore = new LanceDBVectorStore(this.workspacePath, EMBEDDING_DIMENSION, path.join(cacheDirectory, "lancedb"))
+    let created: boolean
+    try {
+      created = await vectorStore.initialize()
+    } catch (err) {
+      // Corrupted index (e.g. from a previous crash mid-write): rebuild from scratch.
+      const message = err instanceof Error ? err.message : String(err)
+      log.warn(`LanceDB store failed to open (${message}); rebuilding index`)
+      await vectorStore.clearIndexData().catch(() => {})
+      created = await vectorStore.initialize()
+    }
+    if (created) {
+      // Embedding profile changed (or first run): cached hashes are meaningless.
+      await this.cacheManager?.clearCacheFile()
+      this.cacheManager = new CacheManager(cacheDirectory, this.workspacePath)
+      await this.cacheManager.initialize()
+      log.info("index recreated; cache reset")
+    }
+
+    const parser = new CodeParser()
+    this.parser = parser
+    const ignoreInstance = await loadIgnore(this.workspacePath)
+    const scanner = new DirectoryScanner(
+      embedder,
+      vectorStore,
+      parser,
+      this.cacheManager,
+      ignoreInstance,
+      this.config.embeddingBatchSize,
+    )
+    const watcher = new FileWatcher(this.workspacePath, ignoreInstance)
+
+    await this.disposeServices()
+    this.embedder = embedder
+    this.vectorStore = vectorStore
+    this.scanner = scanner
+    this.watcher = watcher
+    this.ignoreInstance = ignoreInstance
+
+    watcher.start((changes) => {
+      void this.handleFileChanges(changes)
+    })
+  }
+
+  private async disposeServices(): Promise<void> {
+    await this.watcher?.stop()
+    this.watcher = undefined
+    this.scanner = undefined
+    if (this.vectorStore) {
+      await this.vectorStore.close().catch(() => {})
+      this.vectorStore = undefined
+    }
+  }
+
+  async startIndexing(trigger: "background" | "manual" = "background"): Promise<void> {
+    if (this.disposed || !this.scanner || !this.vectorStore) return
+    if (this.scanning) return
+
+    this.scanning = true
+    try {
+      await this.vectorStore.markIndexingIncomplete()
+
+      // Deferred progress: on an already-indexed project every file is
+      // cache-skipped and the scan finishes in a blink — we don't want the
+      // footer to flash "Indexing 0%". In Progress is shown only once real
+      // work is detected (a file is re-indexed), or after PROGRESS_DEBOUNCE_MS
+      // on long scans (so big verification passes don't look like a hang).
+      let total = 0
+      let progressStarted = false
+      let progressTimer: ReturnType<typeof setTimeout> | undefined
+
+      const result = await this.scanner.scanDirectory(this.workspacePath, {
+        onTotal: (t) => {
+          total = t
+          progressTimer = setTimeout(() => {
+            if (!progressStarted) {
+              progressStarted = true
+              this.stateManager.reportFileQueueProgress(0, total)
+            }
+          }, PROGRESS_DEBOUNCE_MS)
+        },
+        onProgress: (processed) => {
+          if (!progressStarted) {
+            progressStarted = true
+            if (progressTimer) clearTimeout(progressTimer)
+          }
+          this.stateManager.reportFileProgress(processed, total)
+        },
+      })
+      if (progressTimer) clearTimeout(progressTimer)
+
+      if (this.disposed) return
+      await this.vectorStore.markIndexingComplete()
+      // Compact quietly, serialized — never concurrent with other ops.
+      await this.vectorStore.optimizeTable()
+      this.incrementalBatches = 0 // the full scan just compacted everything
+      this.stateManager.setSystemState("Indexed", "Index up-to-date.")
+      log.info(`indexing complete: ${result.processed} processed, ${result.skipped} skipped, ${result.totalBlockCount} blocks`)
+    } catch (err) {
+      if (this.disposed) return
+      const message = err instanceof Error ? err.message : String(err)
+      log.error(`indexing failed: ${message}`)
+      this.stateManager.setSystemState("Error", message)
+    } finally {
+      this.scanning = false
+      // Apply watcher changes that arrived while the scan was running.
+      if (this.pendingIncremental.size > 0) {
+        const pending = this.pendingIncremental
+        this.pendingIncremental = new Map()
+        void this.handleFileChanges(pending)
+      }
+    }
+  }
+
+  /** Incrementally reindexes a batch of changed files from the watcher. */
+  private async handleFileChanges(changes: Map<string, "add" | "change" | "unlink">): Promise<void> {
+    if (this.disposed || !this.embedder || !this.vectorStore || !this.cacheManager) return
+
+    // Gate: never write to LanceDB while a full scan is in flight — scan and
+    // incremental writes must not interleave (LanceDB has no concurrent
+    // writers). Merge into pending; startIndexing applies it after the scan.
+    if (this.scanning) {
+      for (const [filePath, kind] of changes) this.pendingIncremental.set(filePath, kind)
+      return
+    }
+
+    const total = changes.size
+    let completed = 0
+    const counted = new Set<string>()
+    const countFile = (filePath: string) => {
+      if (counted.has(filePath)) return
+      counted.add(filePath)
+      completed++
+      this.stateManager.reportFileProgress(completed, total)
+    }
+    if (total > 0) this.stateManager.reportFileQueueProgress(0, total)
+
+    const blocks: Array<{ block: CodeBlock }> = []
+    const texts: string[] = []
+    const filesToDelete: string[] = []
+    // filePath -> new content hash for files whose content changed (committed after success)
+    const filesToUpdate = new Map<string, string>()
+
+    for (const [filePath, kind] of changes) {
+      if (kind === "unlink") {
+        filesToDelete.push(filePath)
+        continue
+      }
+      try {
+        const stats = await fs.promises.stat(filePath)
+        if (stats.size > MAX_FILE_SIZE_BYTES) {
+          countFile(filePath)
+          continue
+        }
+        const bytes = await readFile(filePath)
+        if (isBinary(bytes)) {
+          countFile(filePath)
+          continue
+        }
+        const content = bytes.toString("utf-8")
+        const fileHash = createHash("sha256").update(content).digest("hex")
+        if (this.cacheManager.getHash(filePath) === fileHash) {
+          countFile(filePath)
+          continue
+        }
+        filesToUpdate.set(filePath, fileHash)
+
+        const fileBlocks = await this.parser.parseFile(filePath, { content, fileHash })
+        for (const block of fileBlocks) {
+          blocks.push({ block })
+          texts.push(block.content.trim())
+        }
+      } catch (err) {
+        countFile(filePath)
+        log.error(`incremental reindex failed for ${filePath}: ${err instanceof Error ? err.message : String(err)}`)
+      }
+    }
+
+    if (filesToDelete.length > 0) {
+      for (const filePath of filesToDelete) {
+        try {
+          await this.vectorStore.deletePointsByFilePath(filePath)
+          this.cacheManager.deleteHash(filePath)
+        } catch (err) {
+          log.error(`failed to delete points for ${filePath}: ${err instanceof Error ? err.message : String(err)}`)
+        }
+        countFile(filePath)
+      }
+    }
+
+    const changedFilePaths = [...filesToUpdate.keys()]
+    try {
+      // Always drop old points for changed files — including files that now
+      // contain no indexable blocks (e.g. content cleared).
+      if (changedFilePaths.length > 0) {
+        await this.vectorStore.deletePointsByMultipleFilePaths(changedFilePaths)
+      }
+
+      if (blocks.length > 0) {
+        const { embeddings } = await this.embedder.createEmbeddings(texts)
+        const points = blocks.map(({ block }, index) => {
+          const vector = embeddings[index]
+          if (!vector) throw new Error(`Missing embedding at index ${index}`)
+          return {
+            id: uuidv5(block.segmentHash, CODE_BLOCK_NAMESPACE),
+            vector,
+            payload: {
+              filePath: relativePath(this.workspacePath, block.file_path),
+              fileHash: block.fileHash,
+              codeChunk: block.content,
+              startLine: block.start_line,
+              endLine: block.end_line,
+            },
+          }
+        })
+        await this.vectorStore.upsertPoints(points)
+        // Files whose blocks were upserted count as completed.
+        for (const block of blocks) countFile(block.block.file_path)
+      }
+
+      // Commit cache hashes only after the store was updated successfully.
+      for (const [filePath, fileHash] of filesToUpdate) {
+        this.cacheManager.updateHash(filePath, fileHash)
+        countFile(filePath)
+      }
+      await this.vectorStore.markIndexingComplete()
+      this.incrementalBatches++
+      if (this.incrementalBatches >= this.optimizeInterval) {
+        this.incrementalBatches = 0
+        // Compact quietly, serialized — prevents fragmentation from many
+        // small incremental commits.
+        await this.vectorStore.optimizeTable()
+      }
+      this.stateManager.setSystemState("Indexed", "Index up-to-date.")
+      log.info(`incrementally updated ${changedFilePaths.length} files (${blocks.length} blocks)`)
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err)
+      log.error(`incremental update failed: ${message}`)
+      this.stateManager.setSystemState("Error", message)
+    }
+  }
+
+  async searchIndex(query: string, directoryPrefix?: string): Promise<VectorStoreSearchResult[]> {
+    if (!this.isFeatureEnabled) return []
+    const currentState = this.stateManager.getCurrentStatus().systemStatus
+    if (currentState !== "Indexed" && currentState !== "Indexing" && currentState !== "Standby" && currentState !== "Locked") {
+      throw new Error(`Code index is not ready for search. Current state: ${currentState}`)
+    }
+    if (!this.embedder || !this.vectorStore || !this.config) return []
+
+    try {
+      const { embeddings } = await this.embedder.createEmbeddings([query])
+      const vector = embeddings[0]
+      if (!vector) throw new Error("Failed to generate embedding for query.")
+
+      const normalizedPrefix = directoryPrefix ? path.normalize(directoryPrefix).replaceAll("\\", "/") : undefined
+      const results = await this.vectorStore.search(
+        vector,
+        normalizedPrefix,
+        this.config.searchMinScore,
+        this.config.searchMaxResults,
+      )
+      // Filter to supported extensions
+      const allowed = new Set(scannerExtensions)
+      return results.filter((result) => {
+        const file = result.payload?.filePath
+        return typeof file === "string" && allowed.has(path.extname(file).toLowerCase())
+      })
+    } catch (err) {
+      log.error(`search failed: ${err instanceof Error ? err.message : String(err)}`)
+      // While locked the dataset may be mid-rebuild by the owning session —
+      // degrade gracefully instead of surfacing a hard error.
+      if (this.stateManager.getCurrentStatus().systemStatus === "Locked") return []
+      throw err
+    }
+  }
+
+  async dispose(): Promise<void> {
+    if (this.disposed) return
+    this.disposed = true
+    if (this.lockRetryTimer) {
+      clearTimeout(this.lockRetryTimer)
+      this.lockRetryTimer = undefined
+    }
+    this.scanner?.cancel()
+    await this.disposeServices()
+    await this.cacheManager?.flush().catch(() => {})
+    if (this.lock) {
+      await this.lock.release().catch(() => {})
+      this.lock = undefined
+    }
+    this.stateManager.dispose()
+    this.statusListeners.clear()
+  }
+}

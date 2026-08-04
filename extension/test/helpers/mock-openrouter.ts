@@ -1,0 +1,122 @@
+// Mock OpenAI-compatible embedding server for offline tests.
+// Produces deterministic pseudo-embeddings: vectors are built from character
+// n-gram hashes, so texts sharing substrings get similar vectors — enough to
+// exercise the real batching / retry / search pipelines deterministically.
+import { createServer, type Server } from "node:http"
+import { createHash } from "node:crypto"
+
+export type EmbeddingHandler = (input: string[]) => number[][]
+
+const DIM = 1536
+
+/** Deterministic embedding: word tokens + character 2-grams, L2-normalized. */
+export function hashEmbedding(text: string, dim = DIM): number[] {
+  const vec = new Array<number>(dim).fill(0)
+  const norm = text.toLowerCase()
+
+  const addHash = (s: string, weight = 1) => {
+    const h = createHash("sha256").update(s).digest()
+    vec[h.readUInt32BE(0) % dim] += weight
+  }
+
+  // word tokens — strong identifier-level signal
+  for (const token of norm.match(/[a-z0-9_]+/g) ?? []) {
+    if (token.length >= 3) addHash(`w:${token}`, 2)
+  }
+  // character 2-grams — substring signal
+  for (let i = 0; i < norm.length - 1; i++) {
+    const gram = norm.slice(i, i + 2)
+    if (/[a-z0-9]/.test(gram)) addHash(gram)
+  }
+
+  let len = 0
+  for (const v of vec) len += v * v
+  len = Math.sqrt(len) || 1
+  for (let i = 0; i < dim; i++) vec[i] /= len
+  return vec
+}
+
+export type MockOpenRouterOptions = {
+  /** Respond with base64-encoded float32 embeddings instead of float arrays. */
+  base64?: boolean
+  /** Number of consecutive 429 responses before succeeding (rate-limit retry test). */
+  rateLimitAttempts?: number
+  /** Number of consecutive 500 responses before succeeding. */
+  serverErrorAttempts?: number
+  /** Custom embedding function (defaults to hashEmbedding). */
+  embed?: EmbeddingHandler
+  /** Hook to inspect incoming requests. */
+  onRequest?: (body: { model?: string; input?: unknown; encoding_format?: string }, count: number) => void
+}
+
+export type MockOpenRouter = {
+  server: Server
+  url: string
+  port: number
+  requestCount: number
+  close(): Promise<void>
+}
+
+export async function startMockOpenRouter(options: MockOpenRouterOptions = {}): Promise<MockOpenRouter> {
+  let requestCount = 0
+  const server = createServer((req, res) => {
+    let raw = ""
+    req.on("data", (chunk) => (raw += chunk))
+    req.on("end", () => {
+      requestCount++
+      res.setHeader("content-type", "application/json")
+      let body: { model?: string; input?: unknown; encoding_format?: string }
+      try {
+        body = JSON.parse(raw)
+      } catch {
+        res.statusCode = 400
+        res.end(JSON.stringify({ error: { message: "bad json" } }))
+        return
+      }
+
+      options.onRequest?.(body, requestCount)
+
+      if (options.rateLimitAttempts && requestCount <= options.rateLimitAttempts) {
+        res.statusCode = 429
+        res.end(JSON.stringify({ error: { message: "rate limited", code: 429 } }))
+        return
+      }
+      if (options.serverErrorAttempts && requestCount <= options.serverErrorAttempts) {
+        res.statusCode = 500
+        res.end(JSON.stringify({ error: { message: "internal error" } }))
+        return
+      }
+
+      const input = Array.isArray(body.input) ? (body.input as string[]) : [body.input as string]
+      const embed = options.embed ?? hashEmbedding
+      const data = input.map((text) => {
+        const vec = embed(text)
+        if (options.base64) {
+          const buf = Buffer.from(new Float32Array(vec).buffer)
+          return { embedding: buf.toString("base64") }
+        }
+        return { embedding: vec }
+      })
+      res.statusCode = 200
+      res.end(
+        JSON.stringify({
+          data,
+          usage: { prompt_tokens: input.reduce((a, t) => a + Math.ceil(t.length / 4), 0), total_tokens: 0 },
+        }),
+      )
+    })
+  })
+
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve))
+  const address = server.address()
+  if (!address || typeof address === "string") throw new Error("no port")
+  const port = address.port
+
+  return {
+    server,
+    url: `http://127.0.0.1:${port}/api/v1`,
+    port,
+    requestCount: () => requestCount,
+    close: () => new Promise<void>((resolve) => server.close(() => resolve())),
+  }
+}

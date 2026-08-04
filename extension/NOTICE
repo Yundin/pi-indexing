@@ -1,0 +1,14 @@
+pi-codebase-indexing
+
+This extension includes code ported from Kilo Code
+(https://github.com/Kilo-Org/kilocode), which is licensed under the MIT
+License. The ported components are:
+
+- worker/parser/queries/*.ts — tree-sitter syntax queries for ~30 languages
+- worker/parser/markdown-parser.ts — markdown section parser
+- worker/shared/protocol.ts — worker RPC protocol (adapted)
+- worker/index-manager.ts, worker/directory-scanner.ts, worker/code-parser.ts,
+  worker/cache-manager.ts, worker/lancedb-store.ts — indexing pipeline
+  architecture and constants (adapted for pi extension API)
+
+See LICENSE for the full MIT license text.

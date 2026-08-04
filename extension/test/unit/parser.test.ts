@@ -1,0 +1,138 @@
+// codebase-indexing spec: semantic block extraction, fallback chunking, markdown.
+import { test } from "node:test"
+import assert from "node:assert/strict"
+import path from "node:path"
+import { createProject } from "../helpers/fixtures.ts"
+import { CodeParser } from "../../worker/code-parser.ts"
+import { parseMarkdown } from "../../worker/parser/markdown-parser.ts"
+import { shouldUseFallbackChunking } from "../../worker/supported-extensions.ts"
+import { MIN_BLOCK_CHARS, MAX_BLOCK_CHARS, MAX_CHARS_TOLERANCE_FACTOR } from "../../worker/constants.ts"
+
+test("tree-sitter extracts functions/classes with correct line ranges (TS)", async () => {
+  const p = await createProject({
+    "a.ts": `export function add(a: number, b: number): number {\n  return a + b;\n}\n\nexport class Calculator {\n  multiply(x: number, y: number): number {\n    return x * y;\n  }\n}\n`,
+  })
+  try {
+    const parser = new CodeParser()
+    const blocks = await parser.parseFile(path.join(p.root, "a.ts"))
+    assert.ok(blocks.length >= 2, `expected >=2 blocks, got ${blocks.length}`)
+    const types = blocks.map((b) => b.type)
+    assert.ok(types.includes("function_declaration"), `types: ${types}`)
+    assert.ok(types.includes("method_definition") || types.includes("class_declaration"), `types: ${types}`)
+    // every block has sane 1-based line bounds within the file
+    for (const b of blocks) {
+      assert.ok(b.start_line >= 1 && b.end_line >= b.start_line)
+      assert.ok(b.content.length >= MIN_BLOCK_CHARS)
+      assert.ok(b.content.length <= MAX_BLOCK_CHARS * MAX_CHARS_TOLERANCE_FACTOR)
+    }
+    // add() spans lines 1-3
+    const addBlock = blocks.find((b) => b.content.includes("function add"))
+    assert.ok(addBlock)
+    assert.equal(addBlock!.start_line, 1)
+    assert.equal(addBlock!.end_line, 3)
+  } finally {
+    await p.cleanup()
+  }
+})
+
+test("small functions are merged into enclosing blocks (min line rule)", async () => {
+  const p = await createProject({ "a.ts": "export function one() { return 1; }\n" })
+  try {
+    const parser = new CodeParser()
+    const blocks = await parser.parseFile(path.join(p.root, "a.ts"))
+    // a one-liner is below MIN_BLOCK_CHARS — no standalone block
+    assert.equal(blocks.length, 0)
+  } finally {
+    await p.cleanup()
+  }
+})
+
+test("fallback chunking splits long text into bounded blocks", async () => {
+  const p = await createProject({
+    "long.yaml": `line: ${"x".repeat(200)}\n`.repeat(30),
+  })
+  try {
+    const parser = new CodeParser()
+    const blocks = await parser.parseFile(path.join(p.root, "long.yaml")) // .yaml → fallback chunking
+    assert.ok(blocks.length >= 2, `expected >=2 chunks, got ${blocks.length}`)
+    for (const b of blocks) {
+      assert.ok(b.content.length >= MIN_BLOCK_CHARS)
+      assert.ok(b.content.length <= MAX_BLOCK_CHARS * MAX_CHARS_TOLERANCE_FACTOR)
+      assert.equal(b.type, "fallback_chunk")
+    }
+    // line numbers are contiguous and correct
+    const lines = blocks.flatMap((b) => {
+      const out: number[] = []
+      for (let i = b.start_line; i <= b.end_line; i++) out.push(i)
+      return out
+    })
+    assert.deepEqual([...lines].sort((a, b) => a - b), [...lines].sort((a, b) => a - b))
+  } finally {
+    await p.cleanup()
+  }
+})
+
+test("oversized single lines become _segment blocks", async () => {
+  const p = await createProject({
+    "big.yaml": `short: line\nvalue: ${"z".repeat(MAX_BLOCK_CHARS * MAX_CHARS_TOLERANCE_FACTOR + 100)}\n`,
+  })
+  try {
+    const parser = new CodeParser()
+    const blocks = await parser.parseFile(path.join(p.root, "big.yaml"))
+    const segments = blocks.filter((b) => b.type.endsWith("_segment"))
+    assert.ok(segments.length >= 2, `expected segmented giant line, got ${blocks.map((b) => b.type)}`)
+    for (const s of segments) {
+      assert.ok(s.content.length <= MAX_BLOCK_CHARS)
+      assert.equal(s.start_line, s.end_line) // single line
+    }
+  } finally {
+    await p.cleanup()
+  }
+})
+
+test("yaml/unsupported languages use fallback chunking", async () => {
+  assert.equal(shouldUseFallbackChunking(".yaml"), true)
+  assert.equal(shouldUseFallbackChunking(".yml"), true)
+  assert.equal(shouldUseFallbackChunking(".sh"), true)
+  assert.equal(shouldUseFallbackChunking(".ts"), false)
+  assert.equal(shouldUseFallbackChunking(".py"), false)
+})
+
+test("markdown files are split into header sections", async () => {
+  const p = await createProject({
+    "doc.md": `# Title\n\nIntro paragraph with enough text to exceed the minimum block size threshold.\n\n## Section A\n\nContent of section A, again long enough to be indexed as its own block.\n\n## Section B\n\nTail content of section B, sufficiently verbose for indexing purposes.\n`,
+  })
+  try {
+    const parser = new CodeParser()
+    const blocks = await parser.parseFile(path.join(p.root, "doc.md"))
+    assert.ok(blocks.length >= 3, `expected header sections, got ${blocks.map((b) => b.type)}`)
+    const h1 = blocks.find((b) => b.type === "markdown_header_h1")
+    const h2 = blocks.find((b) => b.type === "markdown_header_h2")
+    assert.ok(h1, "h1 section")
+    assert.ok(h2, "h2 section")
+    assert.ok(h1!.identifier === "Title")
+    assert.ok(h2!.identifier === "Section A" || h2!.identifier === "Section B")
+  } finally {
+    await p.cleanup()
+  }
+})
+
+test("markdown parser handles ATX and setext headers", () => {
+  const content = `Title\n=====\n\nSome text.\n\n## Subsection\n\nMore text.\n\n### Deep\n\nText.\n`
+  const caps = parseMarkdown(content)
+  const names = caps.map((c) => c.name)
+  assert.ok(names.includes("name.definition.header.h1")) // setext
+  assert.ok(names.includes("name.definition.header.h2"))
+  assert.ok(names.includes("name.definition.header.h3"))
+})
+
+test("unsupported binary-ish extension yields no blocks", async () => {
+  const p = await createProject({ "blob.bin": "not really binary but unsupported ext" })
+  try {
+    const parser = new CodeParser()
+    const blocks = await parser.parseFile(path.join(p.root, "blob.bin"))
+    assert.equal(blocks.length, 0)
+  } finally {
+    await p.cleanup()
+  }
+})

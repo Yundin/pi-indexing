@@ -1,0 +1,331 @@
+// Directory scanner: discovers supported files, parses semantic blocks and
+// upserts them in batches. Adapted from Kilo Code's processors/scanner.ts (MIT).
+import { stat, readFile } from "node:fs/promises"
+import path from "node:path"
+import { glob } from "glob"
+import { createHash } from "node:crypto"
+import { FileIgnore, type IgnoreMatcher } from "./ignore.ts"
+import { scannerExtensions } from "./supported-extensions.ts"
+import type { CodeBlock } from "./code-parser.ts"
+import type { CodeParser } from "./code-parser.ts"
+import type { OpenRouterEmbedder } from "./embedder.ts"
+import type { LanceDBVectorStore, Point } from "./lancedb-store.ts"
+import type { CacheManager } from "./cache-manager.ts"
+import { CODE_BLOCK_NAMESPACE, MAX_FILE_SIZE_BYTES, MAX_BATCH_RETRIES, INITIAL_RETRY_DELAY_MS, PARSING_CONCURRENCY } from "./constants.ts"
+import { isBinary } from "./is-binary.ts"
+import { uuidv5 } from "./uuid.ts"
+import { createServiceLog } from "./log.ts"
+
+const log = createServiceLog("indexing-scanner")
+
+export type ScanResult = {
+  processed: number
+  skipped: number
+  totalBlockCount: number
+}
+
+function toPosix(value: string): string {
+  return value.replaceAll("\\", "/")
+}
+
+function relativePath(root: string, filePath: string): string {
+  return toPosix(path.relative(root, filePath)).replaceAll("\\", "/")
+}
+
+/**
+ * Scans a workspace and indexes supported files. Runs inside the worker.
+ */
+export type ScanCallbacks = {
+  /** Called once the candidate list is known (after the glob pass). */
+  onTotal?: (total: number) => void
+  /** Called each time a file is actually processed (changed content → re-indexed). */
+  onProgress?: (processed: number, total: number) => void
+}
+
+export class DirectoryScanner {
+  private cancelled = false
+  private workspaceRoot = ""
+  private readonly extensions: ReadonlySet<string>
+  private batchSegmentThreshold: number
+  private readonly maxBatchRetries: number
+  private readonly embedder: OpenRouterEmbedder
+  private readonly vectorStore: LanceDBVectorStore
+  private readonly codeParser: CodeParser
+  private readonly cacheManager: CacheManager
+  private readonly ignoreInstance: IgnoreMatcher
+
+  constructor(
+    embedder: OpenRouterEmbedder,
+    vectorStore: LanceDBVectorStore,
+    codeParser: CodeParser,
+    cacheManager: CacheManager,
+    ignoreInstance: IgnoreMatcher,
+    batchSegmentThreshold?: number,
+    maxBatchRetries?: number,
+    extensions: readonly string[] = scannerExtensions,
+  ) {
+    this.embedder = embedder
+    this.vectorStore = vectorStore
+    this.codeParser = codeParser
+    this.cacheManager = cacheManager
+    this.ignoreInstance = ignoreInstance
+    this.batchSegmentThreshold = batchSegmentThreshold ?? 60
+    this.maxBatchRetries = maxBatchRetries ?? MAX_BATCH_RETRIES
+    this.extensions = new Set(extensions)
+  }
+
+  cancel(): void {
+    this.cancelled = true
+  }
+
+  get isCancelled(): boolean {
+    return this.cancelled
+  }
+
+  updateBatchSegmentThreshold(newThreshold: number): void {
+    this.batchSegmentThreshold = newThreshold
+  }
+
+  async scanDirectory(
+    directory: string,
+    callbacks?: ScanCallbacks,
+  ): Promise<ScanResult> {
+    this.cancelled = false
+    this.workspaceRoot = directory
+
+    const allPaths = await glob("**/*", {
+      cwd: directory,
+      absolute: true,
+      nodir: true,
+      dot: false,
+      ignore: FileIgnore.PATTERNS,
+      maxDepth: Infinity,
+    })
+
+    const supportedPaths = allPaths.filter((filePath) => {
+      const ext = path.extname(filePath).toLowerCase()
+      const relativeFilePath = relativePath(directory, filePath)
+      if (!relativeFilePath) return false
+      if (FileIgnore.match(relativeFilePath)) return false
+      return this.extensions.has(ext) && !this.ignoreInstance.ignores(relativeFilePath)
+    })
+
+    log.info(`scanning ${directory}: discovered ${allPaths.length} files, ${supportedPaths.length} candidates`)
+    callbacks?.onTotal?.(supportedPaths.length)
+
+    const processedFiles = new Set<string>()
+    let processedCount = 0
+    let skippedCount = 0
+    let totalBlockCount = 0
+
+    // Batch accumulation (protected by the single-threaded worker loop)
+    let currentBatchBlocks: CodeBlock[] = []
+    let currentBatchTexts: string[] = []
+    let batchFileInfos: Array<{ filePath: string; fileHash: string; isNew: boolean }> = []
+    const batched = new Map<string, string>()
+    let batchPromiseChain: Promise<void> = Promise.resolve()
+
+    const queueBatch = (blocks: CodeBlock[], texts: string[], infos: Array<{ filePath: string; fileHash: string; isNew: boolean }>) => {
+      batchPromiseChain = batchPromiseChain.then(() => this.processBatch(blocks, texts, infos, commitBatchCache))
+      return batchPromiseChain.catch((err) => {
+        log.error(`batch failed: ${err instanceof Error ? err.message : String(err)}`)
+      })
+    }
+
+    /** Called after a batch is successfully embedded and upserted. */
+    const commitBatchCache = (infos: Array<{ filePath: string; fileHash: string; isNew: boolean }>) => {
+      for (const info of infos) {
+        this.cacheManager.updateHash(info.filePath, info.fileHash)
+        batched.delete(info.filePath)
+      }
+    }
+
+    const processFile = async (filePath: string) => {
+      if (this.cancelled) return
+      try {
+        const stats = await stat(filePath)
+        if (this.cancelled) return
+        if (stats.size > MAX_FILE_SIZE_BYTES) {
+          skippedCount++
+          return
+        }
+
+        const bytes = await readFile(filePath)
+        if (isBinary(bytes)) {
+          skippedCount++
+          return
+        }
+        const content = bytes.toString("utf-8")
+        if (this.cancelled) return
+
+        const currentFileHash = createHash("sha256").update(content).digest("hex")
+        processedFiles.add(filePath)
+
+        const cachedFileHash = this.cacheManager.getHash(filePath)
+        const isNewFile = !cachedFileHash
+        if (cachedFileHash === currentFileHash) {
+          skippedCount++
+          return
+        }
+
+        const blocks = await this.codeParser.parseFile(filePath, { content, fileHash: currentFileHash })
+        if (this.cancelled) return
+
+        const fileBlockCount = blocks.length
+        processedCount++
+        callbacks?.onProgress?.(processedCount, supportedPaths.length)
+
+        if (!isNewFile) {
+          await this.vectorStore.deletePointsByMultipleFilePaths([filePath])
+        }
+
+        if (blocks.length > 0) {
+          let queued = false
+          const info = { filePath, fileHash: currentFileHash, isNew: true }
+          for (const block of blocks) {
+            if (this.cancelled) break
+            const trimmedContent = block.content.trim()
+            if (!trimmedContent) continue
+
+            currentBatchBlocks.push(block)
+            currentBatchTexts.push(trimmedContent)
+
+            if (currentBatchBlocks.length >= this.batchSegmentThreshold) {
+              const batchBlocks = [...currentBatchBlocks]
+              const batchTexts = [...currentBatchTexts]
+              const batchInfos = queued ? [...batchFileInfos] : [...batchFileInfos, info]
+              queued = true
+              currentBatchBlocks = []
+              currentBatchTexts = []
+              batchFileInfos = []
+              void queueBatch(batchBlocks, batchTexts, batchInfos)
+            }
+          }
+
+          totalBlockCount += fileBlockCount
+          if (!queued) {
+            batchFileInfos.push(info)
+            queued = true
+          }
+        } else {
+          this.cacheManager.updateHash(filePath, currentFileHash)
+        }
+      } catch (error) {
+        log.error(`error processing file ${filePath}: ${error instanceof Error ? error.message : String(error)}`)
+      }
+    }
+
+    // Bounded-concurrency parse loop (classic worker pool). processFile and
+    // queueBatch are declared above; the pool is started after all parses queue.
+    const parseConcurrency = PARSING_CONCURRENCY
+    let nextIndex = 0
+    const parsePool = async () => {
+      while (nextIndex < supportedPaths.length) {
+        if (this.cancelled) return
+        const filePath = supportedPaths[nextIndex++]
+        await processFile(filePath)
+      }
+    }
+    const parseWorkers = Array.from({ length: Math.min(parseConcurrency, supportedPaths.length) }, () => parsePool())
+    const waitForParses = Promise.all(parseWorkers).then(() => {})
+
+    await waitForParses
+
+    // Flush remaining batch
+    if (currentBatchBlocks.length > 0 && !this.cancelled) {
+      const batchBlocks = [...currentBatchBlocks]
+      const batchTexts = [...currentBatchTexts]
+      const batchInfos = [...batchFileInfos]
+      currentBatchBlocks = []
+      currentBatchTexts = []
+      batchFileInfos = []
+      await queueBatch(batchBlocks, batchTexts, batchInfos)
+    }
+
+    if (this.cancelled) {
+      log.info(`scan cancelled after ${processedCount} processed`)
+      return { processed: processedCount, skipped: skippedCount, totalBlockCount }
+    }
+
+    await batchPromiseChain.catch(() => {})
+
+    // Handle deleted / no-longer-supported files
+    const oldHashes = this.cacheManager.getAllHashes()
+    for (const cachedFilePath of Object.keys(oldHashes)) {
+      if (!processedFiles.has(cachedFilePath)) {
+        try {
+          await this.vectorStore.deletePointsByFilePath(cachedFilePath)
+          this.cacheManager.deleteHash(cachedFilePath)
+        } catch (error) {
+          log.error(`failed to delete points for ${cachedFilePath}: ${error instanceof Error ? error.message : String(error)}`)
+        }
+      }
+    }
+
+    await this.cacheManager.flush()
+    log.info(`scan complete: ${processedCount} processed, ${skippedCount} skipped, ${totalBlockCount} blocks`)
+    return { processed: processedCount, skipped: skippedCount, totalBlockCount }
+  }
+
+  private async processBatch(
+    batchBlocks: CodeBlock[],
+    batchTexts: string[],
+    batchFileInfos: Array<{ filePath: string; fileHash: string; isNew: boolean }>,
+    onBatchCommitted?: (infos: Array<{ filePath: string; fileHash: string; isNew: boolean }>) => void,
+  ): Promise<void> {
+    if (this.cancelled || batchBlocks.length === 0) return
+
+    let attempts = 0
+    let lastError: Error | null = null
+    let success = false
+
+    while (attempts < this.maxBatchRetries && !success) {
+      attempts++
+      if (this.cancelled) return
+
+      try {
+        const uniqueFilePaths = [...new Set(batchFileInfos.filter((info) => !info.isNew).map((info) => info.filePath))]
+        if (uniqueFilePaths.length > 0) {
+          await this.vectorStore.deletePointsByMultipleFilePaths(uniqueFilePaths)
+        }
+
+        if (this.cancelled) return
+
+        const { embeddings } = await this.embedder.createEmbeddings(batchTexts)
+
+        const points: Point[] = batchBlocks.map((block, index) => {
+          const vector = embeddings[index]
+          if (!vector) {
+            throw new Error(`Missing embedding for block at index ${index}`)
+          }
+          return {
+            id: uuidv5(block.segmentHash, CODE_BLOCK_NAMESPACE),
+            vector,
+            payload: {
+              filePath: relativePath(this.workspaceRoot, block.file_path),
+              fileHash: block.fileHash,
+              codeChunk: block.content,
+              startLine: block.start_line,
+              endLine: block.end_line,
+            },
+          }
+        })
+
+        await this.vectorStore.upsertPoints(points)
+        onBatchCommitted?.(batchFileInfos)
+        success = true
+      } catch (error) {
+        lastError = error as Error
+        log.error(`batch attempt ${attempts} failed: ${error instanceof Error ? error.message : String(error)}`)
+        if (attempts < this.maxBatchRetries) {
+          const delay = INITIAL_RETRY_DELAY_MS * Math.pow(2, attempts - 1)
+          await new Promise((resolve) => setTimeout(resolve, delay))
+        }
+      }
+    }
+
+    if (!success && lastError) {
+      throw lastError
+    }
+  }
+}
