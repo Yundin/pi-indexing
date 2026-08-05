@@ -54,6 +54,11 @@ test("a failing batch must not silently truncate the scan or report false Comple
       const errored = await worker.waitForState("Error", 20_000)
       assert.ok(errored, `expected Error status after a permanently failing batch, got: ${worker.statusSequence().join(" -> ")}`)
 
+      // The Error status must surface the real cause (the 401), not a generic
+      // "something went wrong in batch 1".
+      const errStatus = worker.statuses.find((s) => s.state === "Error")
+      assert.match(errStatus?.message ?? "", /Last error:.*401/i, `error should name the cause: ${errStatus?.message}`)
+
       // Batch 1 fails on 3 internal attempts (requests #2-4) after validation
       // (request #1); batches 2 and 3 must still have been attempted
       // afterwards. Exactly 4 requests means they were silently dropped.

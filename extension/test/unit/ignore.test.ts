@@ -98,3 +98,39 @@ test("loadIgnore applies nested .gitignore relative to its directory", async () 
     await p.cleanup()
   }
 })
+
+test("FileIgnore.matchDir prunes directory subtrees covered by built-in rules", () => {
+  // ignored folder names at any depth
+  assert.equal(FileIgnore.matchDir("node_modules"), true)
+  assert.equal(FileIgnore.matchDir("a/b/vendor"), true)
+  assert.equal(FileIgnore.matchDir("dist"), true)
+  assert.equal(FileIgnore.matchDir(".git"), true)
+  // directory-scoped file patterns: everything under logs/coverage is ignored
+  assert.equal(FileIgnore.matchDir("logs"), true)
+  assert.equal(FileIgnore.matchDir("src/coverage"), true)
+  // plain source dirs are not pruned
+  assert.equal(FileIgnore.matchDir("src"), false)
+  assert.equal(FileIgnore.matchDir("src/main"), false)
+  assert.equal(FileIgnore.matchDir(""), false)
+})
+
+test("WorkspaceIgnore.ignoresDir prunes .gitignore/.piignore directory subtrees", async () => {
+  const p = await createProject({
+    ".gitignore": "generated/\n*.log\n",
+    ".piignore": "protos/\n",
+    "generated/x.ts": "export const a = 1\n",
+    "protos/api.proto": "syntax = 'proto3';\n",
+    "src/keep.ts": "export const b = 1\n",
+  })
+  try {
+    const ig = await loadIgnore(p.root)
+    assert.equal(ig.ignoresDir("generated"), true)
+    assert.equal(ig.ignoresDir("generated/"), true) // trailing slash tolerated
+    assert.equal(ig.ignoresDir("protos"), true)
+    // file-level rules (*.log) never prune a whole directory
+    assert.equal(ig.ignoresDir("src"), false)
+    assert.equal(ig.ignoresDir("src/keep.ts"), false)
+  } finally {
+    await p.cleanup()
+  }
+})

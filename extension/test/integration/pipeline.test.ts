@@ -133,6 +133,22 @@ test("gitignored, binary and oversized files are excluded", async () => {
   })
 })
 
+test("scanner never descends into ignored directories (node_modules, gitignored)", async () => {
+  const files = {
+    "src/ok.ts": "export function visibleMarker(): string { return 'visible-value'; }\n",
+    "node_modules/pkg/index.ts": "export function NODE_MODULES_ONLY(): number { return 42; }\n",
+    ".gitignore": "generated/\n",
+    "generated/gen.ts": "export function GENERATED_ONLY(): number { return 1; }\n",
+  }
+  await withPipeline(files, async (ctx) => {
+    await initAndComplete(ctx)
+    assert.ok(await searchFinds(ctx, "visibleMarker", (f) => f.endsWith("ok.ts")))
+    // built-in rule (node_modules) and .gitignore dir are pruned during the walk
+    assert.equal(await searchFinds(ctx, "NODE_MODULES_ONLY", (f) => f.includes("node_modules")), false)
+    assert.equal(await searchFinds(ctx, "GENERATED_ONLY", (f) => f.includes("generated")), false)
+  })
+})
+
 test("index persists across re-init (LanceDB reuse, cache-skip)", async () => {
   await withPipeline(SAMPLE_FILES, async (ctx) => {
     await initAndComplete(ctx)

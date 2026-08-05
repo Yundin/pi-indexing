@@ -94,6 +94,28 @@ export const FileIgnore = {
 
     return false
   },
+
+  /**
+   * True when the whole directory subtree is covered by the built-in rules —
+   * safe to stop descending during a walk. Mirrors `match` for files: a
+   * directory is prunable when any path part is an ignored folder
+   * (node_modules, dist, ...), or when an ignored-files pattern matches
+   * everything under it (e.g. the logs pattern matches the whole logs dir).
+   */
+  matchDir(dirPath: string): boolean {
+    const normalized = dirPath.replaceAll("\\", "/").replace(/\/+$/, "")
+    if (!normalized || normalized === ".") return false
+
+    for (const part of normalized.split("/")) {
+      if (IGNORE_FOLDERS.has(part)) return true
+    }
+
+    for (const pattern of IGNORE_FILES) {
+      if (minimatch(`${normalized}/**`, pattern, { dot: true })) return true
+    }
+
+    return false
+  },
 }
 
 const ignoreFileNames = [".gitignore", ".piignore"] as const
@@ -184,6 +206,20 @@ class WorkspaceIgnore implements IgnoreMatcher {
     const rel = toPosix(path.normalize(filePath))
     if (!rel || rel === "." || rel === ".." || rel.startsWith("../") || path.isAbsolute(rel)) return false
     return this.matcher.ignores(rel)
+  }
+
+  /**
+   * True when the directory subtree is fully ignored by .gitignore/.piignore —
+   * safe to stop descending during a walk. The trailing slash is required:
+   * the `ignore` library matches "dist/" but not "dist" itself. The library
+   * does not re-include files under an ignored directory (negation only works
+   * at file level), so pruning here can never drop a file that the file-level
+   * filter would keep.
+   */
+  ignoresDir(dirPath: string): boolean {
+    const rel = toPosix(path.normalize(dirPath)).replace(/\/+$/, "")
+    if (!rel || rel === "." || rel === ".." || rel.startsWith("../") || path.isAbsolute(rel)) return false
+    return this.matcher.ignores(`${rel}/`)
   }
 }
 

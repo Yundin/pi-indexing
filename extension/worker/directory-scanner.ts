@@ -1,8 +1,8 @@
 // Directory scanner: discovers supported files, parses semantic blocks and
 // upserts them in batches. Adapted from Kilo Code's processors/scanner.ts (MIT).
-import { stat, readFile } from "node:fs/promises"
+import { stat, readFile, readdir } from "node:fs/promises"
+import type { Dirent } from "node:fs"
 import path from "node:path"
-import { glob } from "glob"
 import { createHash } from "node:crypto"
 import { FileIgnore, type IgnoreMatcher } from "./ignore.ts"
 import { scannerExtensions } from "./supported-extensions.ts"
@@ -78,6 +78,59 @@ export class DirectoryScanner {
     this.cancelled = true
   }
 
+  isCancelled(): boolean {
+    return this.cancelled
+  }
+
+  /**
+   * Walks the workspace tree and returns absolute file paths, pruning descent
+   * into directories fully covered by the built-in ignore rules (FileIgnore)
+   * or by .gitignore/.piignore. Mirrors the previous glob-recursive-walk
+   * semantics (dot:false, nodir): dot entries are skipped and symlinks are
+   * treated as leaves (never followed). Without pruning, the walk enumerated
+   * every file under node_modules (~23k paths) before the candidate filter
+   * dropped them — this walk only touches directories that can contain
+   * indexable files.
+   */
+  private async walkProject(root: string): Promise<string[]> {
+    const results: string[] = []
+    const pending: string[] = [""]
+
+    while (pending.length > 0) {
+      if (this.cancelled) return results
+      const rel = pending.pop()!
+      const abs = rel === "" ? root : path.join(root, rel)
+
+      let entries: Dirent[]
+      try {
+        entries = await readdir(abs, { withFileTypes: true })
+      } catch (error) {
+        log.debug(`skipping unreadable directory ${abs}: ${error instanceof Error ? error.message : String(error)}`)
+        continue
+      }
+
+      entries.sort((a, b) => a.name.localeCompare(b.name))
+      for (const entry of entries) {
+        if (this.cancelled) return results
+        if (entry.name.startsWith(".")) continue
+        const entryRel = rel === "" ? entry.name : `${rel}/${entry.name}`
+        if (entry.isDirectory()) {
+          if (!this.shouldPruneDir(entryRel)) pending.push(entryRel)
+        } else {
+          results.push(path.join(root, entryRel))
+        }
+      }
+    }
+
+    return results
+  }
+
+  /** Whether a directory subtree can be skipped entirely: built-in rules first, then .gitignore/.piignore. */
+  private shouldPruneDir(rel: string): boolean {
+    if (FileIgnore.matchDir(rel)) return true
+    return this.ignoreInstance.ignoresDir(rel)
+  }
+
   async scanDirectory(
     directory: string,
     callbacks?: ScanCallbacks,
@@ -85,14 +138,7 @@ export class DirectoryScanner {
     this.cancelled = false
     this.workspaceRoot = directory
 
-    const allPaths = await glob("**/*", {
-      cwd: directory,
-      absolute: true,
-      nodir: true,
-      dot: false,
-      ignore: FileIgnore.PATTERNS,
-      maxDepth: Infinity,
-    })
+    const allPaths = await this.walkProject(directory)
 
     const supportedPaths = allPaths.filter((filePath) => {
       const ext = path.extname(filePath).toLowerCase()
@@ -115,6 +161,7 @@ export class DirectoryScanner {
     let currentBatchTexts: string[] = []
     let batchFileInfos: Array<{ filePath: string; fileHash: string; isNew: boolean }> = []
     let failedBatches = 0
+    let lastBatchError: unknown
     let batchPromiseChain: Promise<void> = Promise.resolve()
 
     const queueBatch = (blocks: CodeBlock[], texts: string[], infos: Array<{ filePath: string; fileHash: string; isNew: boolean }>) => {
@@ -125,6 +172,7 @@ export class DirectoryScanner {
         .then(() => this.processBatch(blocks, texts, infos, commitBatchCache))
         .catch((err) => {
           failedBatches++
+          lastBatchError = err
           log.error(`batch failed: ${err instanceof Error ? err.message : String(err)}`)
         })
       return batchPromiseChain
@@ -263,8 +311,12 @@ export class DirectoryScanner {
     log.info(`scan complete: ${processedCount} processed, ${skippedCount} skipped, ${totalBlockCount} blocks`)
     if (failedBatches > 0) {
       // Never report success when part of the index is missing — surface the
-      // failure so the caller can show an Error status and the user can retry.
-      throw new Error(`Indexing completed with ${failedBatches} failed batch(es); the index may be incomplete`)
+      // failure (with the real cause, e.g. an embedding 401) so the caller can
+      // show an Error status and the user can act on it.
+      const detail = lastBatchError instanceof Error ? lastBatchError.message : String(lastBatchError ?? "unknown error")
+      throw new Error(
+        `Indexing completed with ${failedBatches} failed batch(es); the index may be incomplete. Last error: ${detail}`,
+      )
     }
     return { processed: processedCount, skipped: skippedCount, totalBlockCount }
   }
