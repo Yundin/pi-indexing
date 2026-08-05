@@ -9,7 +9,7 @@ import type { StatusSnapshot } from "./state-manager.ts"
 import { CacheManager } from "./cache-manager.ts"
 import { CodeParser } from "./code-parser.ts"
 import { OpenRouterEmbedder } from "./embedder.ts"
-import { LanceDBVectorStore } from "./lancedb-store.ts"
+import { LanceDBVectorStore, isLikelyCorruption } from "./lancedb-store.ts"
 import { DirectoryScanner } from "./directory-scanner.ts"
 import { FileWatcher } from "./file-watcher.ts"
 import { loadIgnore, type IgnoreMatcher } from "./ignore.ts"
@@ -26,16 +26,11 @@ const log = createServiceLog("indexing-manager")
 
 const EMBEDDING_DIMENSION = 1536 // openai/text-embedding-3-small
 
-/**
- * True when a LanceDB error indicates a damaged dataset (missing data files,
- * broken manifest) rather than a transient I/O failure. Only corruption
- * warrants wiping and rebuilding the index; transient errors must not destroy
- * a healthy dataset.
- */
-function isLikelyCorruption(err: unknown): boolean {
-  const message = err instanceof Error ? err.message : String(err)
-  return /not found|missing|corrupt|manifest|fragment|data file/i.test(message)
-}
+/** How many automatic rebuilds run before giving up on a persistently corrupt dataset. */
+const MAX_REBUILD_ATTEMPTS = 2
+
+/** User-visible status message when corruption is detected and auto-repair starts. */
+const CORRUPTION_REBUILD_MESSAGE = "Index corruption detected; rebuilding index…"
 
 function toPosix(value: string): string {
   return value.replaceAll("\\", "/")
@@ -58,6 +53,13 @@ export class CodeIndexManager {
   private apiKey: string | undefined
   private disposed = false
   private scanning = false
+  /** Promise of the full scan currently in flight (if any), so a rebuild can wait for it to settle. */
+  private scanPromise: Promise<void> | undefined
+  /** True while an automatic corruption rebuild is running — blocks re-entry and re-routes searches. */
+  private rebuilding = false
+  private rebuildAttempts = 0
+  /** Set when the async OpenRouter validation failed (see recreateServices). */
+  private validationError: string | undefined
   private parser = new CodeParser()
   private pendingIncremental = new Map<string, "add" | "change" | "unlink">()
   private statusListeners = new Set<(status: StatusSnapshot) => void>()
@@ -234,13 +236,31 @@ export class CodeIndexManager {
     }
 
     const embedder = new OpenRouterEmbedder(this.apiKey, this.config.model)
-    const validation = await embedder.validateConfiguration()
-    if (!validation.valid) {
-      this.stateManager.setSystemState("Error", `Embedder configuration invalid: ${validation.error}`)
-      throw new Error(`Embedder configuration invalid: ${validation.error}`)
-    }
+    this.validationError = undefined
+    // Validate the key/endpoint asynchronously: never hold up session start on
+    // an HTTP round trip (or its retries) to OpenRouter. On failure we surface
+    // the error and cancel the doomed scan; on success this is a no-op — the
+    // scan itself already proves the key works.
+    void embedder
+      .validateConfiguration()
+      .then((validation) => {
+        if (this.disposed) return
+        if (!validation.valid) {
+          this.validationError = validation.error ?? "unknown error"
+          this.stateManager.setSystemState("Error", `Embedder configuration invalid: ${this.validationError}`)
+          this.scanner?.cancel()
+        }
+      })
+      .catch(() => {})
 
     const vectorStore = new LanceDBVectorStore(this.workspacePath, EMBEDDING_DIMENSION, path.join(cacheDirectory, "lancedb"))
+    // Mid-session corruption (missing data files, broken manifest) is repaired
+    // immediately instead of waiting for the next session start. Not wired for
+    // the read-only (locked) store — a locked session must never touch another
+    // owner's dataset.
+    vectorStore.onCorruption = (error) => {
+      void this.recoverFromCorruption(error)
+    }
     let created: boolean
     try {
       created = await vectorStore.initialize()
@@ -249,6 +269,8 @@ export class CodeIndexManager {
       if (isLikelyCorruption(err)) {
         // Corrupted index (e.g. from a previous crash mid-write): rebuild from scratch.
         log.warn(`LanceDB store is corrupt (${message}); rebuilding index`)
+        // Surface it to the user: the status hook notifies on entering Error.
+        this.stateManager.setSystemState("Error", CORRUPTION_REBUILD_MESSAGE)
         await vectorStore.clearIndexData().catch(() => {})
         created = await vectorStore.initialize()
       } else {
@@ -305,7 +327,29 @@ export class CodeIndexManager {
     if (this.scanning) return
 
     this.scanning = true
+    const run = this.runIndexingScan(trigger).finally(() => {
+      this.scanning = false
+      // Apply watcher changes that arrived while the scan was running.
+      if (this.pendingIncremental.size > 0) {
+        const pending = this.pendingIncremental
+        this.pendingIncremental = new Map()
+        void this.handleFileChanges(pending)
+      }
+      if (this.scanPromise === run) this.scanPromise = undefined
+    })
+    this.scanPromise = run
+    await run
+  }
+
+  private async runIndexingScan(trigger: "background" | "manual"): Promise<void> {
+    const scanner = this.scanner!
     try {
+      // Validation may have failed before the scan started — skip the doomed
+      // full scan and keep the Error status.
+      if (this.validationError) {
+        this.stateManager.setSystemState("Error", `Embedder configuration invalid: ${this.validationError}`)
+        return
+      }
       await this.vectorStore.markIndexingIncomplete()
 
       // Deferred progress: on an already-indexed project every file is
@@ -317,7 +361,7 @@ export class CodeIndexManager {
       let progressStarted = false
       let progressTimer: ReturnType<typeof setTimeout> | undefined
 
-      const result = await this.scanner.scanDirectory(this.workspacePath, {
+      const result = await scanner.scanDirectory(this.workspacePath, {
         onTotal: (t) => {
           total = t
           progressTimer = setTimeout(() => {
@@ -338,25 +382,75 @@ export class CodeIndexManager {
       if (progressTimer) clearTimeout(progressTimer)
 
       if (this.disposed) return
+      // A cancelled scan (validation failure, corruption rebuild, shutdown)
+      // must not finalize the index or claim it is up to date. The captured
+      // scanner matters: after a corruption rebuild this.scanner points at the
+      // fresh scanner, not the one that ran this scan.
+      if (scanner.isCancelled()) return
       await this.vectorStore.markIndexingComplete()
       // Compact quietly, serialized — never concurrent with other ops.
       await this.vectorStore.optimizeTable()
       this.incrementalBatches = 0 // the full scan just compacted everything
+      this.rebuildAttempts = 0 // a healthy scan closes the corruption episode
       this.stateManager.setSystemState("Indexed", "Index up-to-date.")
       log.info(`indexing complete: ${result.processed} processed, ${result.skipped} skipped, ${result.totalBlockCount} blocks`)
     } catch (err) {
       if (this.disposed) return
       const message = err instanceof Error ? err.message : String(err)
       log.error(`indexing failed: ${message}`)
-      this.stateManager.setSystemState("Error", message)
-    } finally {
-      this.scanning = false
-      // Apply watcher changes that arrived while the scan was running.
-      if (this.pendingIncremental.size > 0) {
-        const pending = this.pendingIncremental
-        this.pendingIncremental = new Map()
-        void this.handleFileChanges(pending)
+      // Don't clobber the more useful "rebuilding…" status while a corruption
+      // rebuild is already in flight.
+      if (!this.rebuilding) this.stateManager.setSystemState("Error", message)
+    }
+  }
+
+  /**
+   * Automatic repair after a mid-session corruption detection: cancel in-flight
+   * work, wipe the dataset, recreate services and run a full rebuild scan.
+   * Re-entry is guarded by `rebuilding`; the attempt budget bounds the damage
+   * of a persistently corrupt dataset (e.g. failing disk).
+   */
+  private async recoverFromCorruption(error: unknown): Promise<void> {
+    if (this.disposed) return
+    if (this.rebuilding) return
+    // A locked session holds no lock — the dataset belongs to another process.
+    if (!this.lock) return
+    if (this.rebuildAttempts >= MAX_REBUILD_ATTEMPTS) {
+      log.error(`corruption recurred after ${this.rebuildAttempts} rebuild(s); giving up`)
+      this.stateManager.setSystemState(
+        "Error",
+        `Index corruption persists after ${this.rebuildAttempts} rebuild(s); check disk space/permissions and retry.`,
+      )
+      return
+    }
+
+    this.rebuilding = true
+    this.rebuildAttempts++
+    const message = error instanceof Error ? error.message : String(error)
+    log.warn(`index corruption detected (${message}); rebuilding from scratch`)
+    this.stateManager.setSystemState("Error", CORRUPTION_REBUILD_MESSAGE)
+    this.scanner?.cancel()
+
+    try {
+      // Let the in-flight scan settle (it was just cancelled), then drop stale
+      // watcher changes — the cache reset below makes the rebuild pick every
+      // file up again.
+      await this.scanPromise
+      if (this.disposed) return
+      this.pendingIncremental = new Map()
+      if (this.vectorStore) {
+        await this.vectorStore.close().catch(() => {})
+        await this.vectorStore.clearIndexData().catch(() => {})
       }
+      await this.recreateServices()
+      if (this.disposed) return
+      await this.startIndexing("background")
+    } catch (rebuildErr) {
+      const rebuildMessage = rebuildErr instanceof Error ? rebuildErr.message : String(rebuildErr)
+      log.error(`rebuild failed: ${rebuildMessage}`)
+      this.stateManager.setSystemState("Error", `Index rebuild failed: ${rebuildMessage}`)
+    } finally {
+      this.rebuilding = false
     }
   }
 
@@ -484,12 +578,17 @@ export class CodeIndexManager {
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err)
       log.error(`incremental update failed: ${message}`)
-      this.stateManager.setSystemState("Error", message)
+      // Don't clobber the more useful "rebuilding…" status while a corruption
+      // rebuild is already in flight.
+      if (!this.rebuilding) this.stateManager.setSystemState("Error", message)
     }
   }
 
   async searchIndex(query: string, directoryPrefix?: string): Promise<VectorStoreSearchResult[]> {
     if (!this.isFeatureEnabled) return []
+    if (this.rebuilding) {
+      throw new Error("Code index is rebuilding after corruption; retry shortly.")
+    }
     const currentState = this.stateManager.getCurrentStatus().systemStatus
     if (currentState !== "Indexed" && currentState !== "Indexing" && currentState !== "Standby" && currentState !== "Locked") {
       throw new Error(`Code index is not ready for search. Current state: ${currentState}`)
@@ -519,6 +618,11 @@ export class CodeIndexManager {
       // While locked the dataset may be mid-rebuild by the owning session —
       // degrade gracefully instead of surfacing a hard error.
       if (this.stateManager.getCurrentStatus().systemStatus === "Locked") return []
+      if (this.rebuilding) {
+        throw new Error(
+          `semantic search failed; index corruption detected, rebuilding — retry shortly (${err instanceof Error ? err.message : String(err)})`,
+        )
+      }
       throw err
     }
   }

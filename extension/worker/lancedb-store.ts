@@ -9,6 +9,17 @@ import { createServiceLog } from "./log.ts"
 
 const log = createServiceLog("lancedb-store")
 
+/**
+ * True when a LanceDB error indicates a damaged dataset (missing data files,
+ * broken manifest) rather than a transient I/O failure. Only corruption
+ * warrants wiping and rebuilding the index; transient errors must not destroy
+ * a healthy dataset.
+ */
+export function isLikelyCorruption(err: unknown): boolean {
+  const message = err instanceof Error ? err.message : String(err)
+  return /not found|missing|corrupt|manifest|fragment|data file/i.test(message)
+}
+
 // Every LanceDB operation is serialized through this single module-level queue.
 // LanceDB does not support concurrent write sessions on the same dataset, and
 // the delete-then-add upsert pattern spans two commits — interleaved writers
@@ -83,6 +94,21 @@ export class LanceDBVectorStore {
   private table: Table | null = null
   private readonly vectorTableName = "vector"
   private readonly metadataTableName = "metadata"
+
+  /**
+   * Invoked when a runtime operation fails with a corruption-like error, so
+   * the manager can rebuild immediately instead of waiting for the next
+   * session start. Never set for read-only (locked) stores — a locked session
+   * must not touch another owner's dataset.
+   */
+  onCorruption: ((error: unknown) => void) | undefined
+
+  /** Logs and forwards corruption-like failures to the manager; other errors are left untouched. */
+  private fireCorruptionIfAny(error: unknown): void {
+    if (!isLikelyCorruption(error)) return
+    log.warn(`LanceDB corruption detected: ${error instanceof Error ? error.message : String(error)}`)
+    this.onCorruption?.(error)
+  }
 
   constructor(workspacePath: string, vectorSize: number, dbDirectory: string, profile?: EmbeddingProfile) {
     this.vectorSize = vectorSize
@@ -214,8 +240,6 @@ export class LanceDBVectorStore {
       const vectorTableExists = tableNames.includes(this.vectorTableName)
       const metadataTableExists = tableNames.includes(this.metadataTableName)
 
-      let needsRecreation = false
-
       if (!vectorTableExists) {
         await this.createVectorTable(db)
         await this.createMetadataTable(db)
@@ -225,15 +249,15 @@ export class LanceDBVectorStore {
 
       this.table = await db.openTable(this.vectorTableName)
 
-      // Validate readability: a dataset with missing data files (e.g. from a
-      // previous crash mid-write) passes tableNames/openTable/countRows but
-      // fails on data reads. Surface it here so the manager can rebuild.
-      await this.validateReadable()
-
+      // Read metadata up front: the recreation decision and the corruption
+      // canary gating both depend on it. A missing/corrupt metadata table
+      // surfaces here and the manager rebuilds.
       const storedVectorSize = metadataTableExists ? await this.getStoredVectorSize(db) : null
       const storedSchema = metadataTableExists ? await this.getMetadataValue(db, KEY.schema) : undefined
+      const completeFlag = metadataTableExists ? await this.getMetadataValue(db, KEY.complete) : undefined
       const pointCount = await this.table.countRows()
 
+      let needsRecreation = false
       if (String(storedSchema) !== SCHEMA || storedVectorSize === null || storedVectorSize !== this.vectorSize) {
         needsRecreation = true
       }
@@ -254,6 +278,16 @@ export class LanceDBVectorStore {
         return true
       }
 
+      // Corruption canary. A dataset cleanly finished (indexing_complete=true)
+      // only gets a constant-cost read of the first row batch — the full
+      // vector scan (linear in index size) is reserved for the crash window
+      // (flag != true), where a previous write may have been interrupted.
+      if (completeFlag === "true") {
+        await this.validateReadableCheap()
+      } else {
+        await this.validateReadable()
+      }
+
       log.info("LanceDB store opened with existing index")
       return false
     })
@@ -262,6 +296,21 @@ export class LanceDBVectorStore {
   private async validateReadable(): Promise<void> {
     try {
       await this.table!.search(new Array(this.vectorSize).fill(0)).limit(1).toArray()
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error)
+      log.warn(`LanceDB dataset is corrupt (${message}); it will be rebuilt`)
+      throw error
+    }
+  }
+
+  /**
+   * Constant-cost canary: reads the first row batch of the vector table, so a
+   * missing/truncated first data file is caught without scanning the whole
+   * index (the full search reads every vector and grows linearly with it).
+   */
+  private async validateReadableCheap(): Promise<void> {
+    try {
+      await this.table!.query().limit(1).toArray()
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error)
       log.warn(`LanceDB dataset is corrupt (${message}); it will be rebuilt`)
@@ -316,6 +365,7 @@ export class LanceDBVectorStore {
         await table.add(lanceData)
       } catch (error) {
         log.error(`failed to upsert points: ${error instanceof Error ? error.message : String(error)}`)
+        this.fireCorruptionIfAny(error)
         throw error
       }
     })
@@ -376,6 +426,7 @@ export class LanceDBVectorStore {
         }))
       } catch (error) {
         log.error(`failed to search: ${error instanceof Error ? error.message : String(error)}`)
+        this.fireCorruptionIfAny(error)
         throw error
       }
     })
@@ -398,6 +449,7 @@ export class LanceDBVectorStore {
         await table.delete(filterCondition)
       } catch (error) {
         log.error(`failed to delete points: ${error instanceof Error ? error.message : String(error)}`)
+        this.fireCorruptionIfAny(error)
         throw error
       }
     })
@@ -446,19 +498,31 @@ export class LanceDBVectorStore {
 
   async markIndexingComplete(): Promise<void> {
     return native(async () => {
-      const db = await this.getDb()
-      const metadataTable = await db.openTable(this.metadataTableName)
-      await this.persistEmbeddingProfile(metadataTable)
-      await this.upsertMetadata(metadataTable, KEY.complete, "true")
+      try {
+        const db = await this.getDb()
+        const metadataTable = await db.openTable(this.metadataTableName)
+        await this.persistEmbeddingProfile(metadataTable)
+        await this.upsertMetadata(metadataTable, KEY.complete, "true")
+      } catch (error) {
+        log.error(`failed to mark indexing complete: ${error instanceof Error ? error.message : String(error)}`)
+        this.fireCorruptionIfAny(error)
+        throw error
+      }
     })
   }
 
   async markIndexingIncomplete(): Promise<void> {
     return native(async () => {
-      const db = await this.getDb()
-      const metadataTable = await db.openTable(this.metadataTableName)
-      await this.persistEmbeddingProfile(metadataTable)
-      await this.upsertMetadata(metadataTable, KEY.complete, "false")
+      try {
+        const db = await this.getDb()
+        const metadataTable = await db.openTable(this.metadataTableName)
+        await this.persistEmbeddingProfile(metadataTable)
+        await this.upsertMetadata(metadataTable, KEY.complete, "false")
+      } catch (error) {
+        log.error(`failed to mark indexing incomplete: ${error instanceof Error ? error.message : String(error)}`)
+        this.fireCorruptionIfAny(error)
+        throw error
+      }
     })
   }
 
@@ -482,6 +546,9 @@ export class LanceDBVectorStore {
         log.info("optimized LanceDB table")
       } catch (error) {
         log.error(`optimize failed: ${error instanceof Error ? error.message : String(error)}`)
+        // Best-effort by design, but a corruption here still needs to reach the
+        // manager (e.g. compaction touching a missing data file).
+        this.fireCorruptionIfAny(error)
       }
     })
   }

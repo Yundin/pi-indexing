@@ -48,14 +48,67 @@ test("corrupt LanceDB index is auto-rebuilt on init", async () => {
         }
       }
       assert.ok(removed > 0, "removed data files")
-      // re-init: should detect the corruption and rebuild
+      // re-init: should detect the corruption, surface an Error status, and rebuild
       await worker.dispose(project.root)
       await new Promise((r) => setTimeout(r, 300))
       worker.clearStatuses()
       await worker.init(project.root, makeInit(project.root, "test-key"))
+      assert.ok(
+        await worker.waitForState("Error", 30_000),
+        `expected a corruption Error status during startup rebuild, got: ${worker.statusSequence().join(" -> ")}`,
+      )
+      assert.ok(
+        worker.statuses.some((s) => s.state === "Error" && /corrupt/i.test(s.message)),
+        `error should mention corruption: ${worker.statusSequence().join(" -> ")}`,
+      )
       assert.ok(await worker.waitForState("Complete", 60_000))
 
       // index is functional again
+      const results = await worker.search(project.root, "multiply Calculator")
+      assert.ok(results.length > 0)
+    } finally {
+      await worker.terminate().catch(() => {})
+      await project.cleanup()
+    }
+  })
+})
+
+test("mid-session corruption is auto-repaired without re-init (lazy rebuild)", async () => {
+  await withEnvMock(async () => {
+    const project = await createProject(SAMPLE_FILES)
+    const worker = WorkerHarness.spawn()
+    try {
+      await worker.init(project.root, makeInit(project.root, "test-key"))
+      await worker.waitForState("Complete")
+
+      // corrupt the dataset the same way: remove ALL vector data files
+      const dbDir = path.join(project.root, ".pi/indexing/lancedb")
+      const dbPath = path.join(dbDir, readdirSync(dbDir)[0])
+      const dataDir = path.join(dbPath, "vector.lance", "data")
+      let removed = 0
+      for (const e of readdirSync(dataDir, { withFileTypes: true })) {
+        if (e.isFile() && e.name.endsWith(".lance")) {
+          rmSync(path.join(dataDir, e.name))
+          removed++
+        }
+      }
+      assert.ok(removed > 0, "removed data files")
+
+      // The first store operation notices the corruption: the search fails and
+      // simultaneously triggers the automatic in-session rebuild.
+      const failed = await worker.search(project.root, "multiply Calculator").catch((e: unknown) => e)
+      assert.ok(failed instanceof Error, `search should fail on the corrupt index, got: ${String(failed)}`)
+      assert.match(String(failed), /rebuilding/, `error should mention the rebuild: ${String(failed)}`)
+
+      // The worker rebuilds from scratch in the background and reports Complete
+      // again — no dispose/re-init involved.
+      worker.clearStatuses()
+      assert.ok(
+        await worker.waitForState("Complete", 60_000),
+        `rebuild should complete, got: ${worker.statusSequence().join(" -> ")}`,
+      )
+
+      // Search works again against the rebuilt index.
       const results = await worker.search(project.root, "multiply Calculator")
       assert.ok(results.length > 0)
     } finally {

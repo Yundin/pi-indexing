@@ -55,3 +55,23 @@ test("optimizeTable compacts the metadata table and keeps search working", async
     await project.cleanup()
   }
 })
+
+test("initialize on an existing complete index keeps it (created=false)", async () => {
+  const project = await createProject()
+  try {
+    const dbDirectory = path.join(project.indexPath(), "lancedb")
+    const store = new LanceDBVectorStore(project.root, 8, dbDirectory)
+    assert.equal(await store.initialize(), true) // fresh tables
+    await store.markIndexingComplete()
+    await store.close()
+
+    // Metadata-first reorder: an existing, cleanly-completed index must be
+    // opened as-is (constant-cost canary), not recreated.
+    assert.equal(await store.initialize(), false)
+    // and remains usable after the second open
+    await store.markIndexingComplete()
+    await store.close()
+  } finally {
+    await project.cleanup()
+  }
+})

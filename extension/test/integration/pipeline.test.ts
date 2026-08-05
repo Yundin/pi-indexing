@@ -273,7 +273,7 @@ test("missing API key -> Error status, no indexing", async () => {
 })
 
 test("embedding failure surfaces as Error status", async () => {
-  // stop the mock before init → validation fails → Error state
+  // stop the mock before init → validation fails → Error state (async)
   const mock = await startMockOpenRouter()
   const prev = process.env.PI_EMBEDDING_BASE_URL
   process.env.PI_EMBEDDING_BASE_URL = mock.url
@@ -281,10 +281,15 @@ test("embedding failure surfaces as Error status", async () => {
   const project = await createProject(SAMPLE_FILES)
   const worker = WorkerHarness.spawn()
   try {
-    // The openai client retries the connection failure twice with real
-    // 500ms/1000ms backoff; the fake clock + parallel ticking collapses that.
+    // Validation is non-blocking: init no longer waits for the OpenRouter
+    // round trip, so the Error status is reported asynchronously instead of
+    // being returned by init itself. The openai client retries the connection
+    // failure twice with real 500ms/1000ms backoff; the fake clock + parallel
+    // ticking collapses that.
     const status = await worker.initWithClock(project.root, makeInit(project.root, "test-key"))
-    assert.equal(status.state, "Error")
+    assert.notEqual(status.state, "Error")
+    const ok = await worker.tickUntil(() => worker.statuses.some((s) => s.state === "Error"), 20_000, 500)
+    assert.equal(ok, true, `expected Error status; got ${JSON.stringify(worker.statusSequence())}`)
   } finally {
     if (prev === undefined) delete process.env.PI_EMBEDDING_BASE_URL
     else process.env.PI_EMBEDDING_BASE_URL = prev
