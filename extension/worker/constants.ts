@@ -20,6 +20,14 @@ export const MAX_BATCH_RETRIES = 3
 export const INITIAL_RETRY_DELAY_MS = 500
 export const PARSING_CONCURRENCY = 10
 
+/**
+ * How many embedding batches may be sent concurrently (HTTP) during a full
+ * scan. LanceDB writes stay strictly serialized regardless. Overridable via
+ * PI_INDEXING_EMBEDDING_CONCURRENCY (snapshotted at worker spawn, used by
+ * tests to force sequential behavior with 1).
+ */
+export const EMBEDDING_CONCURRENCY = 3
+
 /** Embedder */
 export const MAX_BATCH_TOKENS = 100000
 export const MAX_ITEM_TOKENS = 8191

@@ -11,7 +11,7 @@ import type { CodeParser } from "./code-parser.ts"
 import type { OpenRouterEmbedder } from "./embedder.ts"
 import type { LanceDBVectorStore, Point } from "./lancedb-store.ts"
 import type { CacheManager } from "./cache-manager.ts"
-import { CODE_BLOCK_NAMESPACE, MAX_FILE_SIZE_BYTES, MAX_BATCH_RETRIES, INITIAL_RETRY_DELAY_MS, PARSING_CONCURRENCY } from "./constants.ts"
+import { CODE_BLOCK_NAMESPACE, MAX_FILE_SIZE_BYTES, MAX_BATCH_RETRIES, INITIAL_RETRY_DELAY_MS, PARSING_CONCURRENCY, EMBEDDING_CONCURRENCY } from "./constants.ts"
 import { isBinary } from "./is-binary.ts"
 import { uuidv5 } from "./uuid.ts"
 import { createServiceLog } from "./log.ts"
@@ -30,6 +30,25 @@ function toPosix(value: string): string {
 
 function relativePath(root: string, filePath: string): string {
   return toPosix(path.relative(root, filePath)).replaceAll("\\", "/")
+}
+
+/**
+ * Simple promise-chain mutex (same pattern as embedder.ts's Mutex): serializes
+ * the delete+upsert section of processBatch across concurrent embed workers.
+ * A failed write never poisons the next one — the chain swallows rejections
+ * and each processBatch run handles its own retries/errors.
+ */
+class StoreMutex {
+  private tail: Promise<void> = Promise.resolve()
+
+  run<T>(fn: () => Promise<T>): Promise<T> {
+    const result = this.tail.then(fn)
+    this.tail = result.then(
+      () => {},
+      () => {},
+    )
+    return result
+  }
 }
 
 /**
@@ -58,11 +77,14 @@ export class DirectoryScanner {
   private readonly extensions: ReadonlySet<string>
   private batchSegmentThreshold: number
   private readonly maxBatchRetries: number
+  private readonly embeddingConcurrency: number
   private readonly embedder: OpenRouterEmbedder
   private readonly vectorStore: LanceDBVectorStore
   private readonly codeParser: CodeParser
   private readonly cacheManager: CacheManager
   private readonly ignoreInstance: IgnoreMatcher
+  /** Serializes LanceDB writes across embed workers (change design D2). */
+  private readonly storeWriteMutex = new StoreMutex()
 
   constructor(
     embedder: OpenRouterEmbedder,
@@ -82,6 +104,11 @@ export class DirectoryScanner {
     this.batchSegmentThreshold = batchSegmentThreshold ?? 60
     this.maxBatchRetries = maxBatchRetries ?? MAX_BATCH_RETRIES
     this.extensions = new Set(extensions)
+    // Env is snapshotted at worker spawn (like PI_INDEXING_OPTIMIZE_INTERVAL),
+    // so this read reflects the environment pi was launched with.
+    const envConcurrency = Number(process.env.PI_INDEXING_EMBEDDING_CONCURRENCY)
+    this.embeddingConcurrency =
+      Number.isFinite(envConcurrency) && envConcurrency > 0 ? Math.floor(envConcurrency) : EMBEDDING_CONCURRENCY
   }
 
   cancel(): void {
@@ -175,33 +202,63 @@ export class DirectoryScanner {
     let batchFileInfos: Array<{ filePath: string; fileHash: string; isNew: boolean }> = []
     let failedBatches = 0
     let lastBatchError: unknown
-    let batchPromiseChain: Promise<void> = Promise.resolve()
+
+    // Embed queue + worker pool: batches are embedded concurrently (up to
+    // embeddingConcurrency HTTP requests in flight) while LanceDB writes stay
+    // strictly serialized by storeWriteMutex (spec: no concurrent writes).
+    // Unlike the old batchPromiseChain — where a rejected batch poisoned every
+    // subsequently queued batch — each batch is processed independently;
+    // failures are counted and surfaced at the end.
+    type QueuedBatch = {
+      blocks: CodeBlock[]
+      texts: string[]
+      infos: Array<{ filePath: string; fileHash: string; isNew: boolean }>
+    }
+    const queue: QueuedBatch[] = []
+    let queueClosed = false
+    let queueWaiters: Array<() => void> = []
+
+    const wakeQueueWaiters = () => {
+      const waiters = queueWaiters
+      queueWaiters = []
+      for (const wake of waiters) wake()
+    }
 
     const queueBatch = (blocks: CodeBlock[], texts: string[], infos: Array<{ filePath: string; fileHash: string; isNew: boolean }>) => {
       this.queuedBlocks += blocks.length
-      // Keep the chain alive on failure: a rejected chain would silently skip
-      // every subsequently queued batch (the scan would report success with a
-      // truncated index). Failures are counted and surfaced at the end.
-      batchPromiseChain = batchPromiseChain
-        .then(() =>
-          this.processBatch(blocks, texts, infos, commitBatchCache, () => {
-            // Embed progress is only meaningful once the parse phase ended and
-            // the block total is fixed — the ratio can then only grow.
-            if (this.embedPhaseStarted) callbacks?.onEmbedProgress?.(this.committedBlocks, this.queuedBlocks)
-          }),
-        )
-        .catch((err) => {
-          failedBatches++
-          lastBatchError = err
-          log.error(`batch failed: ${err instanceof Error ? err.message : String(err)}`)
-        })
-      return batchPromiseChain
+      queue.push({ blocks, texts, infos })
+      wakeQueueWaiters()
     }
 
     /** Called after a batch is successfully embedded and upserted. */
     const commitBatchCache = (infos: Array<{ filePath: string; fileHash: string; isNew: boolean }>) => {
       for (const info of infos) {
         this.cacheManager.updateHash(info.filePath, info.fileHash)
+      }
+    }
+
+    /** One worker: pull a batch, process it, repeat — until the queue is
+     * closed and drained. While parsing is still running an empty queue just
+     * means more batches are coming, so idle workers wait instead of exiting. */
+    const embedWorkerLoop = async (): Promise<void> => {
+      while (!this.cancelled) {
+        const batch = queue.shift()
+        if (!batch) {
+          if (queueClosed) return
+          await new Promise<void>((resolve) => queueWaiters.push(resolve))
+          continue
+        }
+        try {
+          await this.processBatch(batch.blocks, batch.texts, batch.infos, commitBatchCache, () => {
+            // Embed progress is only meaningful once the parse phase ended and
+            // the block total is fixed — the ratio can then only grow.
+            if (this.embedPhaseStarted) callbacks?.onEmbedProgress?.(this.committedBlocks, this.queuedBlocks)
+          })
+        } catch (err) {
+          failedBatches++
+          lastBatchError = err
+          log.error(`batch failed: ${err instanceof Error ? err.message : String(err)}`)
+        }
       }
     }
 
@@ -294,10 +351,15 @@ export class DirectoryScanner {
     const parseWorkers = Array.from({ length: Math.min(parseConcurrency, supportedPaths.length) }, () => parsePool())
     const waitForParses = Promise.all(parseWorkers).then(() => {})
 
+    // Embed workers start alongside parsing: batches queued during the parse
+    // phase are embedded immediately (parse and embed I/O overlap, as with the
+    // old chain), and the pool keeps draining until the queue is closed.
+    const embedWorkers = Array.from({ length: Math.max(1, this.embeddingConcurrency) }, () => embedWorkerLoop())
+
     await waitForParses
 
-    // Flush remaining batch. Queued without awaiting: the chain below drains
-    // it (and everything before it), and in-flight commits get to report embed
+    // Flush remaining batch. Queued without awaiting: the pool drains it (and
+    // everything before it), and in-flight commits get to report embed
     // progress while the embed phase is active.
     if (currentBatchBlocks.length > 0 && !this.cancelled) {
       const batchBlocks = [...currentBatchBlocks]
@@ -311,6 +373,11 @@ export class DirectoryScanner {
 
     if (this.cancelled) {
       log.info(`scan cancelled after ${processedCount} processed`)
+      // Wake embed workers blocked on the empty queue so they observe the
+      // cancellation and exit; in-flight batch HTTP keeps running (aborted by
+      // processBatch's cancelled checks on its next step).
+      queueClosed = true
+      wakeQueueWaiters()
       return { processed: processedCount, skipped: skippedCount, totalBlockCount }
     }
 
@@ -323,7 +390,11 @@ export class DirectoryScanner {
       callbacks?.onEmbedProgress?.(this.committedBlocks, this.queuedBlocks)
     }
 
-    await batchPromiseChain
+    // No more batches can be queued: close the queue and wait for every worker
+    // to drain what is left.
+    queueClosed = true
+    wakeQueueWaiters()
+    await Promise.all(embedWorkers)
 
     // Handle deleted / no-longer-supported files
     const oldHashes = this.cacheManager.getAllHashes()
@@ -370,14 +441,12 @@ export class DirectoryScanner {
       if (this.cancelled) return
 
       try {
-        const uniqueFilePaths = [...new Set(batchFileInfos.filter((info) => !info.isNew).map((info) => info.filePath))]
-        if (uniqueFilePaths.length > 0) {
-          await this.vectorStore.deletePointsByMultipleFilePaths(uniqueFilePaths)
-        }
+        // HTTP embedding runs OUTSIDE the write mutex: requests from different
+        // batches may overlap in flight (that is the point of the pool). Only
+        // the LanceDB write section below is serialized.
+        const { embeddings } = await this.embedder.createEmbeddings(batchTexts, { inputType: "search_document" })
 
         if (this.cancelled) return
-
-        const { embeddings } = await this.embedder.createEmbeddings(batchTexts, { inputType: "search_document" })
 
         const points: Point[] = batchBlocks.map((block, index) => {
           const vector = embeddings[index]
@@ -397,10 +466,19 @@ export class DirectoryScanner {
           }
         })
 
-        await this.vectorStore.upsertPoints(points)
-        this.committedBlocks += batchBlocks.length
-        onBatchCommitted?.(batchFileInfos)
-        onBatchProgress?.()
+        // Strictly one delete+upsert at a time across embed workers (spec: no
+        // concurrent writes to the vector store).
+        await this.storeWriteMutex.run(async () => {
+          const uniqueFilePaths = [...new Set(batchFileInfos.filter((info) => !info.isNew).map((info) => info.filePath))]
+          if (uniqueFilePaths.length > 0) {
+            await this.vectorStore.deletePointsByMultipleFilePaths(uniqueFilePaths)
+          }
+
+          await this.vectorStore.upsertPoints(points)
+          this.committedBlocks += batchBlocks.length
+          onBatchCommitted?.(batchFileInfos)
+          onBatchProgress?.()
+        })
         success = true
       } catch (error) {
         lastError = error as Error

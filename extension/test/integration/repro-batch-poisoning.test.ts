@@ -6,7 +6,9 @@
 //
 // Desired behavior: a failing batch must not poison the whole scan — later
 // batches are still embedded/upserted, and the failure surfaces as an Error
-// status instead of a false "Complete".
+// status instead of a false "Complete". The failing batch is identified by
+// content (failTextSubstring) rather than by request index, so the property
+// holds regardless of the embedding concurrency the scan runs with.
 import { test } from "node:test"
 import assert from "node:assert/strict"
 import { WorkerHarness } from "../helpers/worker-harness.ts"
@@ -14,9 +16,11 @@ import { createProject, makeInit } from "../helpers/fixtures.ts"
 import { startMockOpenRouter } from "../helpers/mock-openrouter.ts"
 
 async function withEnvMock(fn: (mock: { url: string; requestCount: () => number }) => Promise<void>) {
-  // Fail only the scan's first batch: validation is request #1, the 3 retry
-  // attempts of batch 1 are requests #2-4, everything after succeeds.
-  const mock = await startMockOpenRouter({ failFromRequest: 2, failToRequest: 4, failStatus: 401 })
+  // Any request whose input contains the marker fails with 401: the batch
+  // carrying fn0 (whatever its position in the queue) fails permanently —
+  // every one of its retry attempts is rejected — while all other batches
+  // succeed on their first attempt.
+  const mock = await startMockOpenRouter({ failTextSubstring: "poisonedBatch", failStatus: 401 })
   const prev = process.env.PI_EMBEDDING_BASE_URL
   process.env.PI_EMBEDDING_BASE_URL = mock.url
   try {
@@ -29,14 +33,18 @@ async function withEnvMock(fn: (mock: { url: string; requestCount: () => number 
 }
 
 // 4 files x 6 functions = 24 blocks; with embeddingBatchSize=10 that's 3
-// queued batches (10 + 10 + 4).
+// queued batches (10 + 10 + 4). fn0 carries the failure marker, so exactly
+// one of those batches fails permanently; the other two must still be
+// attempted (1 request each, plus the 3 failed attempts of the marker batch,
+// plus validation: 1 + 3 + 2 = 6 requests).
 function manyFunctions(): Record<string, string> {
   const files: Record<string, string> = {}
   for (let f = 0; f < 4; f++) {
     let body = ""
     for (let i = 0; i < 6; i++) {
       const n = f * 6 + i
-      body += `export function fn${n}(a: number, b: number, c: number): number {\n  const acc = a + b * c + ${n};\n  return acc - ${i};\n}\n\n`
+      const marker = f === 0 && i === 0 ? " + poisonedBatch" : ""
+      body += `export function fn${n}(a: number, b: number, c: number): number {\n  const acc = a + b * c + ${n};\n  return acc - ${i}${marker};\n}\n\n`
     }
     files[`src/file${f}.ts`] = body
   }
@@ -59,11 +67,13 @@ test("a failing batch must not silently truncate the scan or report false Comple
       const errStatus = worker.statuses.find((s) => s.state === "Error")
       assert.match(errStatus?.message ?? "", /Last error:.*401/i, `error should name the cause: ${errStatus?.message}`)
 
-      // Batch 1 fails on 3 internal attempts (requests #2-4) after validation
-      // (request #1); batches 2 and 3 must still have been attempted
-      // afterwards. Exactly 4 requests means they were silently dropped.
+      // The marker batch fails on 3 internal attempts (all 401); batches
+      // without the marker must still have been attempted. With 3 queued
+      // batches that is 1 (validation) + 3 (failed attempts) + 2 (other
+      // batches) = 6 requests. Fewer means the later batches were silently
+      // dropped.
       const requests = mock.requestCount()
-      assert.ok(requests >= 5, `expected later batches to be attempted after batch 1 failed, got only ${requests} requests`)
+      assert.ok(requests >= 6, `expected later batches to be attempted after the marker batch failed, got only ${requests} requests`)
 
       const batchFailures = worker.logs.filter((l) => l.level === "error" && l.message.includes("batch failed"))
       assert.ok(batchFailures.length >= 1, `expected a logged batch failure, got ${batchFailures.length}`)

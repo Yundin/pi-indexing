@@ -51,77 +51,133 @@ export type MockOpenRouterOptions = {
   failToRequest?: number
   /** HTTP status returned once failFromRequest is reached (default 401). */
   failStatus?: number
+  /** Fail every request whose input contains this substring (default 401).
+   * Content-based, so the failing batch is deterministic even when requests
+   * are processed concurrently. */
+  failTextSubstring?: string
+  /** Artificial per-request latency (ms) so concurrent in-flight requests are observable. */
+  delayMs?: number
   /** Custom embedding function (defaults to hashEmbedding). */
   embed?: EmbeddingHandler
   /** Hook to inspect incoming requests. */
   onRequest?: (body: { model?: string; input?: unknown; encoding_format?: string; input_type?: string; dimensions?: number }, count: number) => void
 }
 
+export type RequestTiming = { count: number; startedAt: number; finishedAt: number }
+
 export type MockOpenRouter = {
   server: Server
   url: string
   port: number
-  requestCount: number
+  requestCount: () => number
+  /** Peak number of embedding-batch requests (input array with >1 item —
+   * excludes the 1-item validation/query calls) processed concurrently. */
+  maxConcurrentDocumentRequests: () => number
+  /** Timestamps (ms epoch) of when each request started/finished being processed. */
+  requestTimings: () => RequestTiming[]
   close(): Promise<void>
 }
 
 export async function startMockOpenRouter(options: MockOpenRouterOptions = {}): Promise<MockOpenRouter> {
   let requestCount = 0
+  let activeDocumentRequests = 0
+  let peakDocumentConcurrency = 0
+  const timings: RequestTiming[] = []
   const server = createServer((req, res) => {
     let raw = ""
     req.on("data", (chunk) => (raw += chunk))
     req.on("end", () => {
       requestCount++
+      const startedAt = Date.now()
+      const isDocumentRequest = (body: { input?: unknown }): boolean =>
+        Array.isArray(body.input) && body.input.length > 1
+
+      const finish = () => {
+        timings.push({ count: requestCount, startedAt, finishedAt: Date.now() })
+        // Only decrement when the request was counted (bad-JSON requests never
+        // reached the concurrency tracking below).
+        if (body && isDocumentRequest(body)) {
+          activeDocumentRequests--
+        }
+      }
+
       res.setHeader("content-type", "application/json")
-      let body: { model?: string; input?: unknown; encoding_format?: string }
+      let body: { model?: string; input?: unknown; encoding_format?: string; dimensions?: number; input_type?: string }
       try {
         body = JSON.parse(raw)
       } catch {
         res.statusCode = 400
         res.end(JSON.stringify({ error: { message: "bad json" } }))
+        finish()
         return
+      }
+
+      if (isDocumentRequest(body)) {
+        activeDocumentRequests++
+        if (activeDocumentRequests > peakDocumentConcurrency) peakDocumentConcurrency = activeDocumentRequests
       }
 
       options.onRequest?.(body, requestCount)
 
-      if (options.rateLimitAttempts && requestCount <= options.rateLimitAttempts) {
-        res.statusCode = 429
-        res.end(JSON.stringify({ error: { message: "rate limited", code: 429 } }))
-        return
-      }
-      if (options.serverErrorAttempts && requestCount <= options.serverErrorAttempts) {
-        res.statusCode = 500
-        res.end(JSON.stringify({ error: { message: "internal error" } }))
-        return
-      }
-      if (options.failFromRequest && requestCount >= options.failFromRequest && !(options.failToRequest !== undefined && requestCount > options.failToRequest)) {
-        const status = options.failStatus ?? 401
-        res.statusCode = status
-        res.end(JSON.stringify({ error: { message: `forced ${status}` } }))
-        return
+      const respond = () => {
+        try {
+          if (options.rateLimitAttempts && requestCount <= options.rateLimitAttempts) {
+            res.statusCode = 429
+            res.end(JSON.stringify({ error: { message: "rate limited", code: 429 } }))
+            return
+          }
+          if (options.serverErrorAttempts && requestCount <= options.serverErrorAttempts) {
+            res.statusCode = 500
+            res.end(JSON.stringify({ error: { message: "internal error" } }))
+            return
+          }
+          if (options.failFromRequest && requestCount >= options.failFromRequest && !(options.failToRequest !== undefined && requestCount > options.failToRequest)) {
+            const status = options.failStatus ?? 401
+            res.statusCode = status
+            res.end(JSON.stringify({ error: { message: `forced ${status}` } }))
+            return
+          }
+          if (options.failTextSubstring) {
+            const input = Array.isArray(body.input) ? (body.input as string[]) : [body.input as string]
+            if (input.some((t) => typeof t === "string" && t.includes(options.failTextSubstring!))) {
+              const status = options.failStatus ?? 401
+              res.statusCode = status
+              res.end(JSON.stringify({ error: { message: `forced ${status}` } }))
+              return
+            }
+          }
+
+          const input = Array.isArray(body.input) ? (body.input as string[]) : [body.input as string]
+          // Echo the requested MRL dimension when the request carries one, so the
+          // mock matches the real API (vectors of the requested size).
+          const requestedDim =
+            typeof body.dimensions === "number" && body.dimensions >= 32 && body.dimensions <= 4096 ? body.dimensions : DIM
+          const embed = options.embed ?? hashEmbedding
+          const data = input.map((text) => {
+            const vec = options.embed ? embed(text) : hashEmbedding(text, requestedDim)
+            if (options.base64) {
+              const buf = Buffer.from(new Float32Array(vec).buffer)
+              return { embedding: buf.toString("base64") }
+            }
+            return { embedding: vec }
+          })
+          res.statusCode = 200
+          res.end(
+            JSON.stringify({
+              data,
+              usage: { prompt_tokens: input.reduce((a, t) => a + Math.ceil(t.length / 4), 0), total_tokens: 0 },
+            }),
+          )
+        } finally {
+          finish()
+        }
       }
 
-      const input = Array.isArray(body.input) ? (body.input as string[]) : [body.input as string]
-      // Echo the requested MRL dimension when the request carries one, so the
-      // mock matches the real API (vectors of the requested size).
-      const requestedDim =
-        typeof body.dimensions === "number" && body.dimensions >= 32 && body.dimensions <= 4096 ? body.dimensions : DIM
-      const embed = options.embed ?? hashEmbedding
-      const data = input.map((text) => {
-        const vec = options.embed ? embed(text) : hashEmbedding(text, requestedDim)
-        if (options.base64) {
-          const buf = Buffer.from(new Float32Array(vec).buffer)
-          return { embedding: buf.toString("base64") }
-        }
-        return { embedding: vec }
-      })
-      res.statusCode = 200
-      res.end(
-        JSON.stringify({
-          data,
-          usage: { prompt_tokens: input.reduce((a, t) => a + Math.ceil(t.length / 4), 0), total_tokens: 0 },
-        }),
-      )
+      if (options.delayMs && options.delayMs > 0) {
+        setTimeout(respond, options.delayMs)
+      } else {
+        respond()
+      }
     })
   })
 
@@ -135,6 +191,8 @@ export async function startMockOpenRouter(options: MockOpenRouterOptions = {}): 
     url: `http://127.0.0.1:${port}/api/v1`,
     port,
     requestCount: () => requestCount,
+    maxConcurrentDocumentRequests: () => peakDocumentConcurrency,
+    requestTimings: () => timings,
     close: () =>
       new Promise<void>((resolve) => {
         // Close idle keep-alive sockets first — otherwise undici pools keep
