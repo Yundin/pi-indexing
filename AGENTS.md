@@ -13,6 +13,7 @@ prefixes (`feat:`/`fix:`/`test:`/`docs:`).
 - `extension/worker/` — worker thread pipeline: `index-manager`, `directory-scanner`, `code-parser`, `embedder`, `lancedb-store`, `cache-manager`, `file-watcher`; tree-sitter queries in `parser/queries/`.
 - `extension/shared/` — types crossing the thread boundary (`protocol.ts` RPC, `config.ts`).
 - `openspec/` — spec-driven OpenSpec workflow. Specs are written in **Russian**. The canonical workflow skills live in `.pi/skills/openspec-*` (propose → apply → archive).
+- The `openspec` CLI is **not installed globally** — call it via `npx openspec <cmd>` (devDependency `@fission-ai/openspec` in root `package.json`).
 
 ## Verification
 
