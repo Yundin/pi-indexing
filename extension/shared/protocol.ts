@@ -33,6 +33,9 @@ export type VectorStoreSearchResult = {
   }
 }
 
+/** What kind of work a status update reports: full-scan parsing, full-scan embedding, or incremental reindexing of changed files. */
+export type IndexingPhase = "parse" | "embed" | "incremental"
+
 export type IndexingStatus = {
   state: "Disabled" | "In Progress" | "Complete" | "Error" | "Standby" | "Locked"
   message: string
@@ -43,6 +46,8 @@ export type IndexingStatus = {
   totalItems: number
   /** What `processedItems`/`totalItems` count during a full scan: files (parse phase) or blocks (embed phase). */
   currentItemUnit: "files" | "blocks"
+  /** Which kind of work the status reports — lets the UI name the phase instead of showing an anonymous percentage. */
+  phase: IndexingPhase
   percent: number
 }
 

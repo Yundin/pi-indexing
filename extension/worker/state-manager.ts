@@ -3,8 +3,8 @@ import type { IndexingStatus } from "../shared/protocol.ts"
 
 export type IndexingState = "Standby" | "Indexing" | "Indexed" | "Error" | "Locked"
 
-/** Phase of a full scan: files are parsed first, then blocks are embedded. */
-export type IndexingPhase = "parse" | "embed"
+/** Phase of indexing work: full-scan parse, full-scan embed, or incremental reindexing of changed files. */
+export type IndexingPhase = "parse" | "embed" | "incremental"
 
 export type StatusSnapshot = {
   systemStatus: IndexingState
@@ -13,6 +13,8 @@ export type StatusSnapshot = {
   totalItems: number
   /** What processedItems/totalItems count: files (parse phase) or blocks (embed phase). */
   currentItemUnit: "files" | "blocks"
+  /** Which kind of work the snapshot reports. */
+  phase: IndexingPhase
   percent: number
 }
 
@@ -45,6 +47,7 @@ export class CodeIndexStateManager {
       processedItems: this._processedItems,
       totalItems: this._totalItems,
       currentItemUnit: this._phase === "embed" ? "blocks" : "files",
+      phase: this._phase,
       percent: this._percent,
     }
   }
@@ -61,6 +64,7 @@ export class CodeIndexStateManager {
       // Leaving an active scan resets the monotonic clamp so the next scan
       // can start its progress from 0 again.
       this._lastPercent = 0
+      this._phase = "parse"
       if (newState === "Standby" && message === undefined) this._statusMessage = "Ready."
       if (newState === "Indexed" && message === undefined) this._statusMessage = "Index up-to-date."
       if (newState === "Error" && message === undefined) this._statusMessage = "An error occurred."
@@ -69,18 +73,18 @@ export class CodeIndexStateManager {
     this.emit()
   }
 
-  /** Plain files-based progress for incremental updates (unit "files", full scale). */
+  /** Plain files-based progress for incremental reindexing of changed files (unit "files", full scale). */
   public reportFileProgress(processedFiles: number, totalFiles: number, currentFileBasename?: string): void {
     // Each phase owns its own 0-100 scale; entering a different phase resets
     // the monotonic clamp so the new phase can start from 0.
-    if (this._phase !== "parse") this._lastPercent = 0
+    if (this._phase !== "incremental") this._lastPercent = 0
     const percent = this.clampPercent(totalFiles > 0 ? (processedFiles / totalFiles) * 100 : 0)
     const progressChanged =
       processedFiles !== this._processedItems || totalFiles !== this._totalItems || percent !== this._percent
 
     if (!progressChanged && this._systemStatus === "Indexing") return
 
-    this._phase = "parse"
+    this._phase = "incremental"
     this._processedItems = processedFiles
     this._totalItems = totalFiles
     this._percent = percent
@@ -172,7 +176,7 @@ export function normalizeIndexingStatus(status: StatusSnapshot): IndexingStatus 
   // Percent is computed by the state manager (two-phase full scans, monotonic
   // clamp); just pass the snapshot's value through.
   const percent = Math.min(100, Math.max(0, Math.round(status.percent)))
-  const common = { processedFiles, totalFiles, processedItems, totalItems, currentItemUnit, percent }
+  const common = { processedFiles, totalFiles, processedItems, totalItems, currentItemUnit, phase: status.phase, percent }
 
   if (status.systemStatus === "Error") {
     return { state: "Error", message: status.message || "Indexing failed.", ...common }

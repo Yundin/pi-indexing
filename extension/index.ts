@@ -59,8 +59,14 @@ let currentProject: string | undefined
 
 function statusText(status: IndexingStatus): string {
   switch (status.state) {
-    case "In Progress":
-      return `Indexing ${status.percent}% (${status.processedItems}/${status.totalItems} ${status.currentItemUnit})`
+    case "In Progress": {
+      // Full scans run two phases (parse files, then embed blocks), each on its
+      // own 0-100% scale; incremental updates reindex changed files. Name the
+      // phase so the footer doesn't show two anonymous "Indexing X%" runs.
+      const label =
+        status.phase === "embed" ? "embedding" : status.phase === "incremental" ? "updating" : "parsing"
+      return `Indexing: ${label} ${status.percent}% (${status.processedItems}/${status.totalItems} ${status.currentItemUnit})`
+    }
     case "Complete":
       return "Indexing: complete"
     case "Error":
@@ -114,7 +120,7 @@ async function startIndexing(ctx: ExtensionContext): Promise<string> {
 
   const apiKey = await getOpenRouterKey(ctx)
   if (!apiKey) {
-    state.status = { state: "Error", message: "OpenRouter API key is not configured. Run /login to add an OpenRouter key.", processedFiles: 0, totalFiles: 0, processedItems: 0, totalItems: 0, currentItemUnit: "files", percent: 0 }
+    state.status = { state: "Error", message: "OpenRouter API key is not configured. Run /login to add an OpenRouter key.", processedFiles: 0, totalFiles: 0, processedItems: 0, totalItems: 0, currentItemUnit: "files", phase: "parse", percent: 0 }
     applyStatus(ctx, state.status)
     return "Cannot start indexing: no OpenRouter API key configured. Run /login and try again."
   }
@@ -135,7 +141,7 @@ async function startIndexing(ctx: ExtensionContext): Promise<string> {
     state.active = false
     const message = err instanceof Error ? err.message : String(err)
     log.error(`failed to init worker: ${message}`)
-    state.status = { state: "Error", message, processedFiles: 0, totalFiles: 0, processedItems: 0, totalItems: 0, currentItemUnit: "files", percent: 0 }
+    state.status = { state: "Error", message, processedFiles: 0, totalFiles: 0, processedItems: 0, totalItems: 0, currentItemUnit: "files", phase: "parse", percent: 0 }
     applyStatus(ctx, state.status)
     return `Indexing failed to start: ${message}`
   }

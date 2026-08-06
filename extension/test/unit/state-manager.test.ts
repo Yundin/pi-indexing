@@ -14,6 +14,7 @@ test("state manager reports progress percentages", () => {
   assert.equal(status.processedItems, 10)
   assert.equal(status.totalItems, 100)
   assert.equal(status.percent, 10)
+  assert.equal(status.phase, "incremental")
 })
 
 test("state manager transitions to Indexed/Error/Standby", () => {
@@ -36,6 +37,7 @@ test("full scan reports two phases, each on its own 0-100% scale", () => {
   assert.equal(status.systemStatus, "Indexing")
   assert.equal(status.percent, 50)
   assert.equal(status.currentItemUnit, "files")
+  assert.equal(status.phase, "parse")
   assert.equal(status.processedItems, 5)
   assert.equal(status.totalItems, 10)
   assert.equal(status.message, "Parsing files… (5/10)")
@@ -50,6 +52,7 @@ test("full scan reports two phases, each on its own 0-100% scale", () => {
   status = sm.getCurrentStatus()
   assert.equal(status.percent, 0)
   assert.equal(status.currentItemUnit, "blocks")
+  assert.equal(status.phase, "embed")
   assert.equal(status.message, "Embedding blocks… (0/100)")
 
   sm.reportEmbedProgress(50, 100)
@@ -83,8 +86,9 @@ test("percent never decreases within a phase (monotonic clamp, reset on transiti
 })
 
 test("normalizeIndexingStatus maps worker states to the protocol states", () => {
-  const base = { processedItems: 3, totalItems: 10, currentItemUnit: "files" as const, percent: 30 }
+  const base = { processedItems: 3, totalItems: 10, currentItemUnit: "files" as const, phase: "incremental" as const, percent: 30 }
   assert.equal(normalizeIndexingStatus({ ...base, systemStatus: "Indexing", message: "" }).state, "In Progress")
+  assert.equal(normalizeIndexingStatus({ ...base, systemStatus: "Indexing", message: "" }).phase, "incremental")
   assert.equal(normalizeIndexingStatus({ ...base, systemStatus: "Indexed", message: "" }).state, "Complete")
   assert.equal(normalizeIndexingStatus({ ...base, systemStatus: "Error", message: "x" }).state, "Error")
   assert.equal(normalizeIndexingStatus({ ...base, systemStatus: "Error", message: "x" }).message, "x")

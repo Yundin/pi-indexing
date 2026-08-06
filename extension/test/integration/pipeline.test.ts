@@ -215,6 +215,7 @@ test("fresh scan reports Parsing then Embedding phases; 100% only at completion"
     const parseStatuses = statuses.filter((s) => s.state === "In Progress" && s.currentItemUnit === "files")
     for (const s of parseStatuses) {
       assert.ok(s.percent >= 0 && s.percent <= 100, `parse percent in [0,100], got ${s.percent}%`)
+      assert.equal(s.phase, "parse", `parse statuses tagged with phase: ${messages.join(" | ")}`)
     }
     // the parse phase completes at 100% (all files parsed) before embedding starts
     assert.equal(parseStatuses[parseStatuses.length - 1].percent, 100, `parse ends at 100%: ${messages.join(" | ")}`)
@@ -228,6 +229,7 @@ test("fresh scan reports Parsing then Embedding phases; 100% only at completion"
     const embedStatuses = statuses.filter((s) => s.state === "In Progress" && s.currentItemUnit === "blocks")
     for (const s of embedStatuses) {
       assert.ok(s.percent >= 0 && s.percent <= 100, `embed percent in [0,100], got ${s.percent}%`)
+      assert.equal(s.phase, "embed", `embed statuses tagged with phase: ${messages.join(" | ")}`)
     }
     assert.equal(embedStatuses[0].percent, 0, `embed restarts at 0% after parse: ${messages.join(" | ")}`)
 

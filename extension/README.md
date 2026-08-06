@@ -18,7 +18,7 @@ See [LICENSE](./LICENSE) and [NOTICE](./NOTICE) for attribution.
   - vectors + payload in LanceDB under `.pi/indexing/lancedb/`;
   - incremental updates via chokidar + a sha256 content cache (`.pi/indexing/cache.json`), with periodic LanceDB compaction so many small commits don't fragment the dataset;
   - self-healing: a corrupted LanceDB dataset (crash mid-write, interleaved writers) is detected at open by a constant-cost canary (the full index scan only runs after an unclean shutdown) or on first use, then rebuilt in place with a visible notification — searches during a rebuild return "retry shortly".
-- Footer status (Standby / In Progress % / Complete / Error / Locked); notifications (`ctx.ui.notify`) for errors and the lock situation, plus direct slash-command results.
+- Footer status (Standby / In Progress with the phase named: parsing files, embedding blocks, updating changed files / Complete / Error / Locked); notifications (`ctx.ui.notify`) for errors and the lock situation, plus direct slash-command results.
 - Respects `.gitignore` and `.piignore`; skips `.git`, `node_modules`, `vendor`, binary files and files > 1MB. Ignored directories are pruned during traversal (never walked), so scanning projects with large dependency trees is cheap.
 - Auto-adds `.pi/indexing/` to the project `.gitignore` when indexing is enabled.
 
