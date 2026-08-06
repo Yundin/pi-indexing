@@ -14,7 +14,7 @@ See [LICENSE](./LICENSE) and [NOTICE](./NOTICE) for attribution.
 - `semantic_search` tool for the agent: natural-language query + optional `path` filter, returns ranked `file:start-end (score)` snippets.
 - Background indexing in a worker thread (the pi TUI/agent never blocks):
   - tree-sitter (WASM, ~30 languages) semantic block extraction with line-range fallback chunking and a markdown section parser;
-  - batch embeddings through OpenRouter (`openai/text-embedding-3-small`, 1536 dims) using the API key pi already has for `openrouter` (no new setup);
+  - batch embeddings through OpenRouter (`perplexity/pplx-embed-v1-0.6b`, 1024 dims, MRL-truncatable) using the API key pi already has for `openrouter` (no new setup);
   - vectors + payload in LanceDB under `.pi/indexing/lancedb/`;
   - incremental updates via chokidar + a sha256 content cache (`.pi/indexing/cache.json`), with periodic LanceDB compaction so many small commits don't fragment the dataset;
   - self-healing: a corrupted LanceDB dataset (crash mid-write, interleaved writers) is detected at open by a constant-cost canary (the full index scan only runs after an unclean shutdown) or on first use, then rebuilt in place with a visible notification — searches during a rebuild return "retry shortly".
@@ -54,12 +54,17 @@ locked by another session the tool still searches the existing index read-only.
 ```json
 {
   "enabled": true,
-  "model": "openai/text-embedding-3-small",
-  "searchMinScore": 0.4,
+  "model": "perplexity/pplx-embed-v1-0.6b",
+  "embeddingDimensions": 1024,
+  "searchMinScore": 0.25,
   "searchMaxResults": 50,
   "embeddingBatchSize": 60
 }
 ```
+
+- `model` — embedding model on OpenRouter (anything OpenAI-compatible works).
+- `embeddingDimensions` — output vector size (MRL truncation; must be within the
+  model's supported range). Changing it rebuilds the index.
 
 Changing the embedding model to one with a different vector dimension rebuilds
 the index automatically on the next start.

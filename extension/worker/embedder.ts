@@ -5,6 +5,14 @@ import { createServiceLog } from "./log.ts"
 
 const log = createServiceLog("embedder-openrouter")
 
+export type EmbeddingInputType = "search_query" | "search_document"
+
+export type EmbeddingRequestOptions = {
+  model?: string
+  inputType?: EmbeddingInputType
+  dimensions?: number
+}
+
 export type EmbeddingResponse = {
   embeddings: number[][]
   usage: { promptTokens: number; totalTokens: number }
@@ -50,10 +58,11 @@ const globalRateLimitState = {
 export class OpenRouterEmbedder {
   private readonly embeddingsClient: OpenAI
   private readonly defaultModelId: string
+  private readonly defaultDimensions: number
   private readonly apiKey: string
   private readonly maxItemTokens: number
 
-  constructor(apiKey: string, modelId?: string, maxItemTokens?: number) {
+  constructor(apiKey: string, modelId?: string, defaultDimensions?: number, maxItemTokens?: number) {
     if (!apiKey) {
       throw new Error("API key is required for OpenRouter embedder")
     }
@@ -64,12 +73,15 @@ export class OpenRouterEmbedder {
       baseURL: baseUrl,
       apiKey,
     })
-    this.defaultModelId = modelId || "openai/text-embedding-3-small"
+    this.defaultModelId = modelId || "perplexity/pplx-embed-v1-0.6b"
+    this.defaultDimensions = defaultDimensions || 1024
     this.maxItemTokens = maxItemTokens || MAX_ITEM_TOKENS
   }
 
-  async createEmbeddings(texts: string[], model?: string): Promise<EmbeddingResponse> {
-    const modelToUse = model || this.defaultModelId
+  async createEmbeddings(texts: string[], options: EmbeddingRequestOptions = {}): Promise<EmbeddingResponse> {
+    const modelToUse = options.model || this.defaultModelId
+    const inputType = options.inputType ?? "search_document"
+    const dimensions = options.dimensions ?? this.defaultDimensions
 
     const allEmbeddings: number[][] = []
     const usage = { promptTokens: 0, totalTokens: 0 }
@@ -110,7 +122,7 @@ export class OpenRouterEmbedder {
       }
 
       if (currentBatch.length > 0) {
-        const batchResult = await this.embedBatchWithRetries(currentBatch, modelToUse)
+        const batchResult = await this.embedBatchWithRetries(currentBatch, modelToUse, inputType, dimensions)
         allEmbeddings.push(...batchResult.embeddings)
         usage.promptTokens += batchResult.usage.promptTokens
         usage.totalTokens += batchResult.usage.totalTokens
@@ -123,6 +135,8 @@ export class OpenRouterEmbedder {
   private async embedBatchWithRetries(
     batchTexts: string[],
     model: string,
+    inputType: EmbeddingInputType,
+    dimensions: number,
   ): Promise<{ embeddings: number[][]; usage: { promptTokens: number; totalTokens: number } }> {
     for (let attempts = 0; attempts < MAX_BATCH_RETRIES; attempts++) {
       await this.waitForGlobalRateLimit()
@@ -132,6 +146,8 @@ export class OpenRouterEmbedder {
           input: batchTexts,
           model,
           encoding_format: "float",
+          input_type: inputType,
+          dimensions,
         }
 
         const response = (await this.embeddingsClient.embeddings.create(
@@ -201,6 +217,8 @@ export class OpenRouterEmbedder {
         input: ["test"],
         model: this.defaultModelId,
         encoding_format: "float",
+        input_type: "search_document",
+        dimensions: this.defaultDimensions,
       } as never, {
         timeout: 15_000,
         maxRetries: 2,

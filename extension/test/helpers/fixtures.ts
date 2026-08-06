@@ -35,11 +35,12 @@ async function readFileSafe(p: string): Promise<string> {
   return readFile(p, "utf8")
 }
 
-export const DEFAULT_MODEL = "openai/text-embedding-3-small"
+export const DEFAULT_MODEL = "perplexity/pplx-embed-v1-0.6b"
 
 export function testConfig(overrides: Record<string, unknown> = {}) {
   return {
     model: DEFAULT_MODEL,
+    embeddingDimensions: 1024,
     searchMinScore: 0.2, // lower threshold makes hash-embedding searches robust
     searchMaxResults: 50,
     embeddingBatchSize: 60,

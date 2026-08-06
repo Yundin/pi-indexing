@@ -10,21 +10,28 @@ import { readConfig, writeConfig, ensureIndexingGitIgnored, configPath, indexing
 test("defaults match the spec", () => {
   const c = defaultConfig()
   assert.equal(c.enabled, false) // opt-in, never auto-enabled
-  assert.equal(c.model, "openai/text-embedding-3-small")
+  assert.equal(c.model, "perplexity/pplx-embed-v1-0.6b")
+  assert.equal(c.embeddingDimensions, 1024)
   assert.equal(c.searchMinScore, 0.4)
   assert.equal(c.searchMaxResults, 50)
   assert.equal(c.embeddingBatchSize, 60)
 })
 
 test("normalizeConfig coerces and clamps junk input", () => {
-  const c = normalizeConfig({ enabled: "yes", model: 42, searchMinScore: 99, searchMaxResults: -1, embeddingBatchSize: 1e9 })
+  const c = normalizeConfig({ enabled: "yes", model: 42, embeddingDimensions: 1e9, searchMinScore: 99, searchMaxResults: -1, embeddingBatchSize: 1e9 })
   assert.equal(c.enabled, false)
-  assert.equal(c.model, "openai/text-embedding-3-small")
+  assert.equal(c.model, "perplexity/pplx-embed-v1-0.6b")
+  assert.equal(c.embeddingDimensions, 4096) // clamped to [32,4096]
   assert.equal(c.searchMinScore, 1) // clamped to [0,1]
   assert.equal(c.searchMaxResults, 1) // clamped to [1,500]
   assert.equal(c.embeddingBatchSize, 200) // clamped to [10,200]
   assert.deepEqual(normalizeConfig(undefined), defaultConfig())
   assert.deepEqual(normalizeConfig(null), defaultConfig())
+})
+
+test("normalizeConfig clamps embeddingDimensions to the floor", () => {
+  const c = normalizeConfig({ embeddingDimensions: 1 })
+  assert.equal(c.embeddingDimensions, 32)
 })
 
 test("config survives a write→read roundtrip (persisted state)", async () => {
@@ -54,7 +61,8 @@ test("missing config file returns defaults", async () => {
 test("toConfigInput strips the enabled flag for the worker", () => {
   const input = toConfigInput({ ...defaultConfig(), enabled: true })
   assert.deepEqual(input, {
-    model: "openai/text-embedding-3-small",
+    model: "perplexity/pplx-embed-v1-0.6b",
+    embeddingDimensions: 1024,
     searchMinScore: 0.4,
     searchMaxResults: 50,
     embeddingBatchSize: 60,

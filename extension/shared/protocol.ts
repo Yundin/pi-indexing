@@ -3,6 +3,8 @@
 
 export type IndexingConfigInput = {
   model: string
+  /** Output vector size requested from the embedding API (MRL truncation). */
+  embeddingDimensions: number
   searchMinScore: number
   searchMaxResults: number
   embeddingBatchSize: number

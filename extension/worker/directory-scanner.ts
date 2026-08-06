@@ -345,7 +345,7 @@ export class DirectoryScanner {
 
         if (this.cancelled) return
 
-        const { embeddings } = await this.embedder.createEmbeddings(batchTexts)
+        const { embeddings } = await this.embedder.createEmbeddings(batchTexts, { inputType: "search_document" })
 
         const points: Point[] = batchBlocks.map((block, index) => {
           const vector = embeddings[index]

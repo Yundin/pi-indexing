@@ -24,8 +24,6 @@ import { acquireProjectLock, type LockHandle } from "./lock.ts"
 
 const log = createServiceLog("indexing-manager")
 
-const EMBEDDING_DIMENSION = 1536 // openai/text-embedding-3-small
-
 /** How many automatic rebuilds run before giving up on a persistently corrupt dataset. */
 const MAX_REBUILD_ATTEMPTS = 2
 
@@ -114,6 +112,7 @@ export class CodeIndexManager {
     const cfg = input.config
     this.config = {
       model: cfg.model,
+      embeddingDimensions: cfg.embeddingDimensions,
       searchMinScore: cfg.searchMinScore,
       searchMaxResults: cfg.searchMaxResults,
       embeddingBatchSize: cfg.embeddingBatchSize,
@@ -213,8 +212,8 @@ export class CodeIndexManager {
   private async setupReadOnlySearch(): Promise<void> {
     if (!this.config || !this.apiKey) return
     if (this.embedder && this.vectorStore) return // already provisioned
-    const embedder = new OpenRouterEmbedder(this.apiKey, this.config.model)
-    const store = new LanceDBVectorStore(this.workspacePath, EMBEDDING_DIMENSION, path.join(this.cacheDirectory, "lancedb"))
+    const embedder = new OpenRouterEmbedder(this.apiKey, this.config.model, this.config.embeddingDimensions)
+    const store = new LanceDBVectorStore(this.workspacePath, this.config.embeddingDimensions, path.join(this.cacheDirectory, "lancedb"))
     const ok = await store.openReadOnly()
     if (!ok) {
       log.info("read-only search unavailable: index does not exist yet")
@@ -235,7 +234,7 @@ export class CodeIndexManager {
       await this.cacheManager.initialize()
     }
 
-    const embedder = new OpenRouterEmbedder(this.apiKey, this.config.model)
+    const embedder = new OpenRouterEmbedder(this.apiKey, this.config.model, this.config.embeddingDimensions)
     this.validationError = undefined
     // Validate the key/endpoint asynchronously: never hold up session start on
     // an HTTP round trip (or its retries) to OpenRouter. On failure we surface
@@ -253,7 +252,7 @@ export class CodeIndexManager {
       })
       .catch(() => {})
 
-    const vectorStore = new LanceDBVectorStore(this.workspacePath, EMBEDDING_DIMENSION, path.join(cacheDirectory, "lancedb"))
+    const vectorStore = new LanceDBVectorStore(this.workspacePath, this.config.embeddingDimensions, path.join(cacheDirectory, "lancedb"))
     // Mid-session corruption (missing data files, broken manifest) is repaired
     // immediately instead of waiting for the next session start. Not wired for
     // the read-only (locked) store — a locked session must never touch another
@@ -539,7 +538,7 @@ export class CodeIndexManager {
       }
 
       if (blocks.length > 0) {
-        const { embeddings } = await this.embedder.createEmbeddings(texts)
+        const { embeddings } = await this.embedder.createEmbeddings(texts, { inputType: "search_document" })
         const points = blocks.map(({ block }, index) => {
           const vector = embeddings[index]
           if (!vector) throw new Error(`Missing embedding at index ${index}`)
@@ -596,7 +595,7 @@ export class CodeIndexManager {
     if (!this.embedder || !this.vectorStore || !this.config) return []
 
     try {
-      const { embeddings } = await this.embedder.createEmbeddings([query])
+      const { embeddings } = await this.embedder.createEmbeddings([query], { inputType: "search_query" })
       const vector = embeddings[0]
       if (!vector) throw new Error("Failed to generate embedding for query.")
 

@@ -7,7 +7,7 @@ import { createHash } from "node:crypto"
 
 export type EmbeddingHandler = (input: string[]) => number[][]
 
-const DIM = 1536
+const DIM = 1024
 
 /** Deterministic embedding: word tokens + character 2-grams, L2-normalized. */
 export function hashEmbedding(text: string, dim = DIM): number[] {
@@ -54,7 +54,7 @@ export type MockOpenRouterOptions = {
   /** Custom embedding function (defaults to hashEmbedding). */
   embed?: EmbeddingHandler
   /** Hook to inspect incoming requests. */
-  onRequest?: (body: { model?: string; input?: unknown; encoding_format?: string }, count: number) => void
+  onRequest?: (body: { model?: string; input?: unknown; encoding_format?: string; input_type?: string; dimensions?: number }, count: number) => void
 }
 
 export type MockOpenRouter = {
@@ -102,9 +102,13 @@ export async function startMockOpenRouter(options: MockOpenRouterOptions = {}): 
       }
 
       const input = Array.isArray(body.input) ? (body.input as string[]) : [body.input as string]
+      // Echo the requested MRL dimension when the request carries one, so the
+      // mock matches the real API (vectors of the requested size).
+      const requestedDim =
+        typeof body.dimensions === "number" && body.dimensions >= 32 && body.dimensions <= 4096 ? body.dimensions : DIM
       const embed = options.embed ?? hashEmbedding
       const data = input.map((text) => {
-        const vec = embed(text)
+        const vec = options.embed ? embed(text) : hashEmbedding(text, requestedDim)
         if (options.base64) {
           const buf = Buffer.from(new Float32Array(vec).buffer)
           return { embedding: buf.toString("base64") }

@@ -39,7 +39,7 @@ test("embeds texts in multiple token-bounded batches", async () => {
     assert.equal(embeddings.length, 14)
     assert.ok(mock.requestCount() >= 2, `expected >=2 batch requests, got ${mock.requestCount()}`)
     for (const vec of embeddings) {
-      assert.equal(vec.length, 1536)
+      assert.equal(vec.length, 1024)
     }
   })
 })
@@ -101,17 +101,32 @@ test("decodes base64-encoded embeddings", async () => {
     const e = embedder()
     const { embeddings } = await e.createEmbeddings(["base64 encoded embedding text"])
     assert.equal(embeddings.length, 1)
-    assert.equal(embeddings[0].length, 1536)
+    assert.equal(embeddings[0].length, 1024)
     for (const v of embeddings[0]) assert.ok(Number.isFinite(v))
   })
 })
 
 test("passes the configured model through to the API", async () => {
   await withMock({ onRequest: (body) => modelRequests.push(body.model ?? "") }, async () => {
-    const e = embedder("k", "openai/text-embedding-3-small")
+    const e = embedder("k", "perplexity/pplx-embed-v1-0.6b")
     await e.createEmbeddings(["model check"])
-    assert.ok(modelRequests.every((m) => m === "openai/text-embedding-3-small"))
+    assert.ok(modelRequests.every((m) => m === "perplexity/pplx-embed-v1-0.6b"))
   })
+})
+
+test("sends input_type and dimensions on every request", async () => {
+  const seen: Array<{ input_type?: string; dimensions?: number }> = []
+  await withMock({ onRequest: (body) => seen.push({ input_type: body.input_type, dimensions: body.dimensions }) }, async () => {
+    const e = embedder()
+    await e.createEmbeddings(["document text"])
+    await e.createEmbeddings(["query text"], { inputType: "search_query" })
+    await e.createEmbeddings(["document text"], { inputType: "search_document" })
+  })
+  assert.equal(seen.length, 3)
+  assert.equal(seen[0].input_type, "search_document") // default for indexing
+  assert.equal(seen[0].dimensions, 1024) // default dimension
+  assert.equal(seen[1].input_type, "search_query")
+  assert.equal(seen[2].input_type, "search_document")
 })
 
 test("validateConfiguration reports success against a healthy endpoint", async () => {
