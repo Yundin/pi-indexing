@@ -38,6 +38,11 @@ export type IndexingStatus = {
   message: string
   processedFiles: number
   totalFiles: number
+  /** Items actually worked on, in the unit reported by `currentItemUnit` (files during parsing, blocks during embedding). */
+  processedItems: number
+  totalItems: number
+  /** What `processedItems`/`totalItems` count during a full scan: files (parse phase) or blocks (embed phase). */
+  currentItemUnit: "files" | "blocks"
   percent: number
 }
 

@@ -366,16 +366,27 @@ export class CodeIndexManager {
           progressTimer = setTimeout(() => {
             if (!progressStarted) {
               progressStarted = true
-              this.stateManager.reportFileQueueProgress(0, total)
+              this.stateManager.reportParseProgress(0, total)
             }
           }, PROGRESS_DEBOUNCE_MS)
         },
-        onProgress: (processed) => {
+        // Parse phase: same deferred-progress logic as before — progress is
+        // only shown once a file is really re-indexed, or after the debounce
+        // on long scans.
+        onParseProgress: (parsed) => {
           if (!progressStarted) {
             progressStarted = true
             if (progressTimer) clearTimeout(progressTimer)
           }
-          this.stateManager.reportFileProgress(processed, total)
+          this.stateManager.reportParseProgress(parsed, total)
+        },
+        // Embed phase: real work is demonstrably in flight (blocks were
+        // queued), so it reports without the deferred-progress debounce.
+        onEmbedPhase: (totalBlocks) => {
+          this.stateManager.reportEmbedProgress(0, totalBlocks)
+        },
+        onEmbedProgress: (committed, totalBlocks) => {
+          this.stateManager.reportEmbedProgress(committed, totalBlocks)
         },
       })
       if (progressTimer) clearTimeout(progressTimer)

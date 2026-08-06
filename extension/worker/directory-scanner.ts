@@ -38,13 +38,23 @@ function relativePath(root: string, filePath: string): string {
 export type ScanCallbacks = {
   /** Called once the candidate list is known (after the glob pass). */
   onTotal?: (total: number) => void
-  /** Called each time a file is actually processed (changed content → re-indexed). */
-  onProgress?: (processed: number, total: number) => void
+  /** Called each time a file is parsed (changed content → re-indexed). */
+  onParseProgress?: (parsed: number, totalFiles: number) => void
+  /** Called once, when parsing ends and embedding begins, with the fixed block total. */
+  onEmbedPhase?: (totalBlocks: number) => void
+  /** Called each time a batch of blocks is committed to the store. */
+  onEmbedProgress?: (committedBlocks: number, totalBlocks: number) => void
 }
 
 export class DirectoryScanner {
   private cancelled = false
   private workspaceRoot = ""
+  /** Blocks put into batches so far in the current scan (fixed at embed-phase start). */
+  private queuedBlocks = 0
+  /** Blocks actually committed to the store in the current scan. */
+  private committedBlocks = 0
+  /** True once the embed phase started; embed progress is only emitted after it. */
+  private embedPhaseStarted = false
   private readonly extensions: ReadonlySet<string>
   private batchSegmentThreshold: number
   private readonly maxBatchRetries: number
@@ -137,6 +147,9 @@ export class DirectoryScanner {
   ): Promise<ScanResult> {
     this.cancelled = false
     this.workspaceRoot = directory
+    this.queuedBlocks = 0
+    this.committedBlocks = 0
+    this.embedPhaseStarted = false
 
     const allPaths = await this.walkProject(directory)
 
@@ -165,11 +178,18 @@ export class DirectoryScanner {
     let batchPromiseChain: Promise<void> = Promise.resolve()
 
     const queueBatch = (blocks: CodeBlock[], texts: string[], infos: Array<{ filePath: string; fileHash: string; isNew: boolean }>) => {
+      this.queuedBlocks += blocks.length
       // Keep the chain alive on failure: a rejected chain would silently skip
       // every subsequently queued batch (the scan would report success with a
       // truncated index). Failures are counted and surfaced at the end.
       batchPromiseChain = batchPromiseChain
-        .then(() => this.processBatch(blocks, texts, infos, commitBatchCache))
+        .then(() =>
+          this.processBatch(blocks, texts, infos, commitBatchCache, () => {
+            // Embed progress is only meaningful once the parse phase ended and
+            // the block total is fixed — the ratio can then only grow.
+            if (this.embedPhaseStarted) callbacks?.onEmbedProgress?.(this.committedBlocks, this.queuedBlocks)
+          }),
+        )
         .catch((err) => {
           failedBatches++
           lastBatchError = err
@@ -218,7 +238,7 @@ export class DirectoryScanner {
 
         const fileBlockCount = blocks.length
         processedCount++
-        callbacks?.onProgress?.(processedCount, supportedPaths.length)
+        callbacks?.onParseProgress?.(processedCount, supportedPaths.length)
 
         if (!isNewFile) {
           await this.vectorStore.deletePointsByMultipleFilePaths([filePath])
@@ -276,7 +296,9 @@ export class DirectoryScanner {
 
     await waitForParses
 
-    // Flush remaining batch
+    // Flush remaining batch. Queued without awaiting: the chain below drains
+    // it (and everything before it), and in-flight commits get to report embed
+    // progress while the embed phase is active.
     if (currentBatchBlocks.length > 0 && !this.cancelled) {
       const batchBlocks = [...currentBatchBlocks]
       const batchTexts = [...currentBatchTexts]
@@ -284,12 +306,21 @@ export class DirectoryScanner {
       currentBatchBlocks = []
       currentBatchTexts = []
       batchFileInfos = []
-      await queueBatch(batchBlocks, batchTexts, batchInfos)
+      void queueBatch(batchBlocks, batchTexts, batchInfos)
     }
 
     if (this.cancelled) {
       log.info(`scan cancelled after ${processedCount} processed`)
       return { processed: processedCount, skipped: skippedCount, totalBlockCount }
+    }
+
+    // Enter the embedding phase with the final block total. Every batch is
+    // queued now, so the fixed denominator makes the ratio monotonic — and
+    // commits that already landed during parsing are reported immediately.
+    if (this.queuedBlocks > 0) {
+      this.embedPhaseStarted = true
+      callbacks?.onEmbedPhase?.(this.queuedBlocks)
+      callbacks?.onEmbedProgress?.(this.committedBlocks, this.queuedBlocks)
     }
 
     await batchPromiseChain
@@ -326,6 +357,7 @@ export class DirectoryScanner {
     batchTexts: string[],
     batchFileInfos: Array<{ filePath: string; fileHash: string; isNew: boolean }>,
     onBatchCommitted?: (infos: Array<{ filePath: string; fileHash: string; isNew: boolean }>) => void,
+    onBatchProgress?: () => void,
   ): Promise<void> {
     if (this.cancelled || batchBlocks.length === 0) return
 
@@ -366,7 +398,9 @@ export class DirectoryScanner {
         })
 
         await this.vectorStore.upsertPoints(points)
+        this.committedBlocks += batchBlocks.length
         onBatchCommitted?.(batchFileInfos)
+        onBatchProgress?.()
         success = true
       } catch (error) {
         lastError = error as Error

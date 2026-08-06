@@ -169,6 +169,12 @@ test("cached re-init does not flash In Progress (deferred progress)", async () =
     const seq = ctx.worker.statusSequence()
     assert.ok(!seq.some((s) => s.startsWith("In Progress")), `no In Progress flash, got: ${seq.join(", ")}`)
     assert.ok(seq.some((s) => s.startsWith("Complete")), `reached Complete, got: ${seq.join(", ")}`)
+    // a cache-hit reinit must not emit phase messages either
+    const messages = ctx.worker.statuses.map((s) => s.message)
+    assert.ok(
+      !messages.some((m) => /Parsing files…/.test(m) || /Embedding blocks…/.test(m)),
+      `no phase messages on cache hit, got: ${messages.join(" | ")}`,
+    )
   })
 })
 
@@ -180,6 +186,65 @@ test("fresh scan shows progress from the first processed file", async () => {
     const seq = ctx.worker.statusSequence()
     assert.ok(seq.some((s) => s.startsWith("In Progress")), `fresh scan shows progress, got: ${seq.join(", ")}`)
     assert.ok(seq.some((s) => s.startsWith("Complete")))
+  })
+})
+
+test("fresh scan reports Parsing then Embedding phases; 100% only at completion", async () => {
+  // 12 files x 8 blocks each = 96 blocks -> several embed batches (>60)
+  const many: Record<string, string> = {}
+  for (let i = 0; i < 12; i++) {
+    const methods = [0, 1, 2, 3, 4]
+      .map(
+        (m) =>
+          `  compute${m}(x: number, y: number): number {\n    const sum = x + y;\n    const prod = x * y + ${m};\n    const ratio = prod / sum;\n    return sum + prod + ratio;\n  }`,
+      )
+      .join("\n")
+    many[`src/f${i}.ts`] =
+      `export class Machine${i} {\n${methods}\n}\n\nexport class Helper${i} {\n  run(input: string): string {\n    return input.trim().toLowerCase();\n  }\n}\n`
+  }
+  await withPipeline(many, async (ctx) => {
+    await initAndComplete(ctx)
+    const statuses = ctx.worker.statuses
+    const messages = statuses.map((s) => s.message)
+
+    // parse phase observed first, in files, on its own 0-100% scale
+    const firstParse = statuses.findIndex(
+      (s) => s.state === "In Progress" && s.currentItemUnit === "files" && /Parsing files…/.test(s.message),
+    )
+    assert.ok(firstParse >= 0, `parse phase shown, got: ${messages.join(" | ")}`)
+    const parseStatuses = statuses.filter((s) => s.state === "In Progress" && s.currentItemUnit === "files")
+    for (const s of parseStatuses) {
+      assert.ok(s.percent >= 0 && s.percent <= 100, `parse percent in [0,100], got ${s.percent}%`)
+    }
+    // the parse phase completes at 100% (all files parsed) before embedding starts
+    assert.equal(parseStatuses[parseStatuses.length - 1].percent, 100, `parse ends at 100%: ${messages.join(" | ")}`)
+
+    // embed phase observed after the parse phase, in blocks, restarting at 0%
+    const firstEmbed = statuses.findIndex(
+      (s) => s.state === "In Progress" && s.currentItemUnit === "blocks" && /Embedding blocks…/.test(s.message),
+    )
+    assert.ok(firstEmbed >= 0, `embed phase shown, got: ${messages.join(" | ")}`)
+    assert.ok(firstEmbed > firstParse, `parse precedes embed (${firstParse} < ${firstEmbed})`)
+    const embedStatuses = statuses.filter((s) => s.state === "In Progress" && s.currentItemUnit === "blocks")
+    for (const s of embedStatuses) {
+      assert.ok(s.percent >= 0 && s.percent <= 100, `embed percent in [0,100], got ${s.percent}%`)
+    }
+    assert.equal(embedStatuses[0].percent, 0, `embed restarts at 0% after parse: ${messages.join(" | ")}`)
+
+    // percent never decreases within a phase (reset between phases is expected)
+    const assertMonotonic = (segment: number[], label: string) => {
+      for (let i = 1; i < segment.length; i++) {
+        assert.ok(segment[i] >= segment[i - 1], `${label} monotonic, got: ${segment.join(", ")}`)
+      }
+    }
+    assertMonotonic(parseStatuses.map((s) => s.percent), "parse")
+    assertMonotonic(embedStatuses.map((s) => s.percent), "embed")
+
+    // final status is Complete at 100% (all blocks written, scan finished)
+    const last = statuses[statuses.length - 1]
+    assert.equal(last.state, "Complete")
+    assert.equal(last.percent, 100)
+    assert.equal(embedStatuses[embedStatuses.length - 1].percent, 100, `embed ends at 100%: ${messages.join(" | ")}`)
   })
 })
 
