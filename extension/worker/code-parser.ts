@@ -7,7 +7,7 @@ import type { LanguageParser } from "./parser/language-parser.ts"
 import { loadRequiredLanguageParsers } from "./parser/language-parser.ts"
 import { parseMarkdown } from "./parser/markdown-parser.ts"
 import { scannerExtensions, shouldUseFallbackChunking } from "./supported-extensions.ts"
-import { MAX_BLOCK_CHARS, MIN_BLOCK_CHARS, MIN_CHUNK_REMAINDER_CHARS, MAX_CHARS_TOLERANCE_FACTOR } from "./constants.ts"
+import { MAX_BLOCK_CHARS, MIN_BLOCK_CHARS, MIN_CHUNK_REMAINDER_CHARS, MAX_CHARS_TOLERANCE_FACTOR, MAX_NODE_CHILDREN } from "./constants.ts"
 import { createServiceLog } from "./log.ts"
 
 const log = createServiceLog("indexing-parser")
@@ -132,8 +132,19 @@ export class CodeParser {
       const currentNode = queue.shift()!
       if (currentNode.text.length >= MIN_BLOCK_CHARS) {
         if (currentNode.text.length > MAX_BLOCK_CHARS * MAX_CHARS_TOLERANCE_FACTOR) {
-          if (currentNode.children.filter((child) => child !== null).length > 0) {
-            queue.push(...currentNode.children.filter((child) => child !== null))
+          // A node can carry an extreme number of children (e.g. one giant
+          // array literal in a data file). Beyond MAX_NODE_CHILDREN the node
+          // is no longer a useful semantic unit: descending would visit every
+          // child through the WASM boundary — seconds of CPU for a single
+          // file — so it is chunked as a leaf instead. This also replaces the
+          // old `queue.push(...children)` spread, which crashed with RangeError
+          // on exactly these nodes (children are pushed one by one, preserving
+          // order, without the engine's argument limit).
+          const oversizedChildren = currentNode.children.filter((child) => child !== null)
+          if (oversizedChildren.length > 0 && oversizedChildren.length <= MAX_NODE_CHILDREN) {
+            for (const child of oversizedChildren) {
+              queue.push(child)
+            }
           } else {
             const chunkedBlocks = this.chunkLeafNodeByLines(currentNode, filePath, fileHash, seenSegmentHashes)
             results.push(...chunkedBlocks)

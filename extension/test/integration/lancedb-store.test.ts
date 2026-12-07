@@ -7,8 +7,11 @@ import { test } from "node:test"
 import assert from "node:assert/strict"
 import path from "node:path"
 import { readdir } from "node:fs/promises"
+import pkg from "@lancedb/lancedb"
 import { LanceDBVectorStore } from "../../worker/lancedb-store.ts"
 import { createProject } from "../helpers/fixtures.ts"
+
+const { connect } = pkg as unknown as { connect: (uri: string) => Promise<{ openTable(name: string): Promise<{ delete(filter: string): Promise<unknown>; add(rows: Array<{ key: string; value: string }>): Promise<unknown> }>; close(): Promise<unknown> }> }
 
 /** Path of the sole LanceDB dataset dir created under dbDirectory. */
 async function datasetDir(dbDirectory: string): Promise<string> {
@@ -71,6 +74,35 @@ test("initialize on an existing complete index keeps it (created=false)", async 
     // and remains usable after the second open
     await store.markIndexingComplete()
     await store.close()
+  } finally {
+    await project.cleanup()
+  }
+})
+
+test("initialize recreates the index when the block scheme version mismatches", async () => {
+  const project = await createProject()
+  try {
+    const dbDirectory = path.join(project.indexPath(), "lancedb")
+    const store = new LanceDBVectorStore(project.root, 8, dbDirectory)
+    assert.equal(await store.initialize(), true) // fresh tables
+    await store.close()
+
+    // Simulate an index built by an older chunking scheme: rewrite the
+    // stored block_scheme version directly in the metadata table.
+    const dir = await datasetDir(dbDirectory)
+    const raw = await connect(dir)
+    const metadata = await raw.openTable("metadata")
+    await metadata.delete("key = 'block_scheme'")
+    await metadata.add([{ key: "block_scheme", value: "0-outdated" }])
+    await raw.close()
+
+    // Mismatch triggers one-time recreation (json-fallback-chunking: blocks
+    // from the old scheme must not silently survive the update).
+    const reopened = new LanceDBVectorStore(project.root, 8, dbDirectory)
+    assert.equal(await reopened.initialize(), true)
+    // The stored version is now current: the next open keeps the index.
+    assert.equal(await reopened.initialize(), false)
+    await reopened.close()
   } finally {
     await project.cleanup()
   }

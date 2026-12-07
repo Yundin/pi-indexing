@@ -6,6 +6,12 @@ export const scannerExtensions = allExtensions
 /**
  * Extensions that always use fallback chunking instead of tree-sitter parsing.
  * Adapted from Kilo Code's shared/supported-extensions.ts.
+ *
+ * `.json` is deliberately fallback-only: JSON data dumps (tensor/asset files
+ * with hundreds of thousands of array elements) make tree-sitter-json block
+ * the worker event loop for tens of seconds per file, and nodes with huge
+ * child lists crashed block traversal. Line/segment chunking handles them in
+ * milliseconds and is semantically sufficient for config files.
  */
 export const fallbackExtensions = [
   ".bash",
@@ -13,6 +19,7 @@ export const fallbackExtensions = [
   ".bzl",
   ".build",
   ".gradle",
+  ".json",
   ".ninja",
   ".sh",
   ".zsh",

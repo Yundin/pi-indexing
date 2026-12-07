@@ -6,6 +6,10 @@ export const MAX_BLOCK_CHARS = 1000
 export const MIN_BLOCK_CHARS = 50
 export const MIN_CHUNK_REMAINDER_CHARS = 200
 export const MAX_CHARS_TOLERANCE_FACTOR = 1.15
+/** Nodes with more children are chunked as leaves: descending would visit
+ * every child through the web-tree-sitter WASM boundary — seconds of CPU for
+ * a single data-ish node (e.g. a giant array literal). */
+export const MAX_NODE_CHILDREN = 1000
 
 /** Search */
 export const DEFAULT_SEARCH_MIN_SCORE = 0.4

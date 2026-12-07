@@ -37,8 +37,20 @@ function native<T>(run: () => Promise<T>): Promise<T> {
 }
 
 const SCHEMA = "2"
+
+/**
+ * Version of the block-chunking scheme (how source files are split into
+ * blocks). Bump when parsing/chunking changes block boundaries for any
+ * extension, so existing indexes are recreated once instead of silently
+ * keeping blocks chunked by the old scheme (the file-hash cache would not
+ * notice: file contents did not change).
+ *
+ * "2" — JSON moved to fallback chunking (json-fallback-chunking).
+ */
+const BLOCK_SCHEME_VERSION = "2"
 const KEY = {
   schema: "index_schema",
+  blockScheme: "block_scheme",
   size: "vector_size",
   complete: "indexing_complete",
   provider: "embedding_provider",
@@ -79,8 +91,9 @@ type EmbeddingProfile = {
 /**
  * Local vector store using LanceDB. Vectors are stored in a table named
  * "vector", with a companion "metadata" table describing the embedding
- * profile (model, dimension, schema) so the index can be recreated when
- * the embedding model changes.
+ * profile (model, dimension, schema) and the block-chunking scheme version,
+ * so the index can be recreated when the embedding model or the chunking
+ * scheme changes.
  *
  * All public methods are serialized via `native()`; internal helpers are plain
  * and must only be called from within a serialized public method.
@@ -157,6 +170,7 @@ export class LanceDBVectorStore {
   private createMetadataData() {
     return [
       { key: KEY.schema, value: SCHEMA },
+      { key: KEY.blockScheme, value: BLOCK_SCHEME_VERSION },
       { key: KEY.size, value: String(this.vectorSize) },
       { key: KEY.provider, value: this.profile.provider },
       { key: KEY.model, value: this.profile.modelId },
@@ -228,8 +242,9 @@ export class LanceDBVectorStore {
 
   /**
    * Opens (or creates) the database and tables. Recreates tables when the
-   * vector size or embedding profile no longer matches. Returns true when the
-   * tables were (re)created, false when an existing compatible index was kept.
+   * vector size, embedding profile or block-chunking scheme version no longer
+   * matches. Returns true when the tables were (re)created, false when an
+   * existing compatible index was kept.
    */
   async initialize(): Promise<boolean> {
     return native(async () => {
@@ -254,11 +269,21 @@ export class LanceDBVectorStore {
       // surfaces here and the manager rebuilds.
       const storedVectorSize = metadataTableExists ? await this.getStoredVectorSize(db) : null
       const storedSchema = metadataTableExists ? await this.getMetadataValue(db, KEY.schema) : undefined
+      // An old index without the block_scheme key also mismatches (undefined
+      // !== version) — that is the intended one-time rebuild after the update.
+      // The read-only path never consults this key, so locked sessions on
+      // pre-block_scheme datasets keep searching until the owner rebuilds.
+      const storedBlockScheme = metadataTableExists ? await this.getMetadataValue(db, KEY.blockScheme) : undefined
       const completeFlag = metadataTableExists ? await this.getMetadataValue(db, KEY.complete) : undefined
       const pointCount = await this.table.countRows()
 
       let needsRecreation = false
-      if (String(storedSchema) !== SCHEMA || storedVectorSize === null || storedVectorSize !== this.vectorSize) {
+      if (
+        String(storedSchema) !== SCHEMA ||
+        String(storedBlockScheme) !== BLOCK_SCHEME_VERSION ||
+        storedVectorSize === null ||
+        storedVectorSize !== this.vectorSize
+      ) {
         needsRecreation = true
       }
 
@@ -274,7 +299,7 @@ export class LanceDBVectorStore {
         await this.dropTableIfExists(db, this.metadataTableName)
         await this.createVectorTable(db)
         await this.createMetadataTable(db)
-        log.info(`LanceDB store recreated for embedding profile change (size ${this.vectorSize})`)
+        log.info(`LanceDB store recreated for embedding profile or block scheme change (size ${this.vectorSize})`)
         return true
       }
 

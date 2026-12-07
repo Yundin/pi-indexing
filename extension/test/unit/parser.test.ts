@@ -235,3 +235,81 @@ test("unsupported binary-ish extension yields no blocks", async () => {
     await p.cleanup()
   }
 })
+
+test("json is a fallback-chunked extension", () => {
+  assert.equal(shouldUseFallbackChunking(".json"), true)
+})
+
+test("json goes through fallback chunking with line bounds", async () => {
+  const pkg = JSON.stringify(
+    {
+      name: "demo",
+      version: "1.0.0",
+      scripts: { build: "tsc -p .", test: "node --test" },
+      dependencies: { "web-tree-sitter": "^0.25.0", "@lancedb/lancedb": "^0.20.0" },
+    },
+    null,
+    2,
+  )
+  const p = await createProject({ "package.json": pkg })
+  try {
+    const parser = new CodeParser()
+    const blocks = await parser.parseFile(path.join(p.root, "package.json"))
+    assert.ok(blocks.length >= 1, `expected >=1 block, got ${blocks.length}`)
+    for (const b of blocks) {
+      assert.equal(b.type, "fallback_chunk")
+      assert.ok(b.start_line >= 1 && b.end_line >= b.start_line)
+      assert.ok(b.content.length <= MAX_BLOCK_CHARS * MAX_CHARS_TOLERANCE_FACTOR)
+    }
+  } finally {
+    await p.cleanup()
+  }
+})
+
+test("large single-line JSON is segmented quickly (no tree-sitter stall)", async () => {
+  // Tensor/asset dumps: one line, hundreds of thousands of array elements.
+  // tree-sitter-json on this shape blocked the worker loop for tens of
+  // seconds per file (json-fallback-chunking); fallback must stay fast.
+  const big = JSON.stringify({ data: Array.from({ length: 40000 }, (_, i) => [i * 0.001, -i * 1.5]) })
+  const p = await createProject({ "tensor.json": big })
+  try {
+    const parser = new CodeParser()
+    const t0 = Date.now()
+    const blocks = await parser.parseFile(path.join(p.root, "tensor.json"))
+    const elapsed = Date.now() - t0
+    assert.ok(blocks.length >= 2, `expected >=2 segment blocks, got ${blocks.length}`)
+    for (const b of blocks) {
+      assert.ok(b.type.startsWith("fallback_chunk"), `type: ${b.type}`)
+      assert.equal(b.start_line, 1)
+      assert.equal(b.end_line, 1)
+      assert.ok(b.content.length <= MAX_BLOCK_CHARS * MAX_CHARS_TOLERANCE_FACTOR)
+    }
+    // Old tree-sitter-json path took tens of seconds here; fallback is ms.
+    assert.ok(elapsed < 5000, `fallback chunking took ${elapsed}ms, expected <5000ms`)
+  } finally {
+    await p.cleanup()
+  }
+})
+
+test("node with hundreds of thousands of children is chunked as a leaf, no RangeError", async () => {
+  // A giant array literal inside a captured function: traversal reaches the
+  // oversized node from the capture. Old code crashed with RangeError
+  // (queue.push(...children) over the engine's argument limit); an unbounded
+  // child loop instead stalled >120s on WASM accessor calls. Both defects
+  // are guarded: no exception and bounded time (wide nodes chunk as leaves).
+  const content =
+    "export function make() {\n  const big = [" +
+    Array.from({ length: 200000 }, (_, i) => i).join(",") +
+    "]\n  return big.length\n}\n"
+  const p = await createProject({ "huge.ts": content })
+  try {
+    const parser = new CodeParser()
+    const t0 = Date.now()
+    const blocks = await parser.parseFile(path.join(p.root, "huge.ts"))
+    const elapsed = Date.now() - t0
+    assert.ok(Array.isArray(blocks))
+    assert.ok(elapsed < 10000, `parsing took ${elapsed}ms, expected <10000ms`)
+  } finally {
+    await p.cleanup()
+  }
+})
