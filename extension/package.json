@@ -17,6 +17,12 @@
     "tree-sitter-wasms": "^0.1.13",
     "web-tree-sitter": "^0.25.10"
   },
+  "overrides": {
+    "@lancedb/lancedb": {
+      "@huggingface/transformers": "npm:noop-package@1.0.0",
+      "openai": "npm:noop-package@1.0.0"
+    }
+  },
   "pi": {
     "extensions": [
       "./index.ts"
